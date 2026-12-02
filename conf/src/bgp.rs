@@ -1283,6 +1283,15 @@ impl BgpConfig {
         if !has_router_id {
             return Err("missing required field 'router-id'".into());
         }
+        // RFC 4271 Section 4.2: Hold Time is zero or 3..=65535 (u16 on the wire)
+        if config.hold_time_secs != 0 && !(3..=u64::from(u16::MAX)).contains(&config.hold_time_secs)
+        {
+            return Err(format!(
+                "hold-time must be 0 or between 3 and 65535, got {}",
+                config.hold_time_secs
+            )
+            .into());
+        }
         // RFC 6286 2.2: a zero BGP Identifier is rejected by every peer
         if config.router_id.is_unspecified() {
             return Err("router-id must not be 0.0.0.0".into());
@@ -3423,6 +3432,30 @@ service bgp {
         assert_eq!(config.log_level, "debug");
         assert_eq!(config.hold_time_secs, 90);
         assert_eq!(config.connect_retry_secs, 10);
+    }
+
+    #[test]
+    fn test_from_conf_hold_time_range() {
+        let cases: [(u64, bool); 8] = [
+            (0, true),
+            (1, false),
+            (2, false),
+            (3, true),
+            (65535, true),
+            (65536, false),
+            (65539, false),
+            (u64::MAX, false),
+        ];
+        for (hold_time, valid) in cases {
+            let input = format!(
+                "service bgp {{\n  asn 65001\n  router-id 1.1.1.1\n  hold-time {hold_time}\n}}"
+            );
+            let result = BgpConfig::from_conf_str(&input);
+            assert_eq!(result.is_ok(), valid, "hold-time {hold_time}");
+            if let Ok(config) = result {
+                assert_eq!(config.hold_time_secs, hold_time);
+            }
+        }
     }
 
     #[test]
