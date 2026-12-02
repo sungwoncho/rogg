@@ -1186,6 +1186,9 @@ fn encode_asn(asn: u32, use_4byte_asn: bool) -> Vec<u8> {
     }
 }
 
+/// Max ASNs in one AS_PATH segment (RFC 4271 Section 4.3). Longer ones are split on encode.
+const MAX_AS_PATH_SEGMENT_LEN: usize = 255;
+
 pub(super) fn write_path_attribute(attr: &PathAttribute, use_4byte_asn: bool) -> Vec<u8> {
     let mut bytes = Vec::new();
 
@@ -1197,10 +1200,12 @@ pub(super) fn write_path_attribute(attr: &PathAttribute, use_4byte_asn: bool) ->
         PathAttrValue::AsPath(as_path) => {
             let mut path_bytes = Vec::new();
             for segment in &as_path.segments {
-                path_bytes.push(segment.segment_type as u8);
-                path_bytes.push(segment.segment_len);
-                for asn in &segment.asn_list {
-                    path_bytes.extend_from_slice(&encode_asn(*asn, use_4byte_asn));
+                for chunk in segment.asn_list.chunks(MAX_AS_PATH_SEGMENT_LEN) {
+                    path_bytes.push(segment.segment_type as u8);
+                    path_bytes.push(chunk.len() as u8);
+                    for asn in chunk {
+                        path_bytes.extend_from_slice(&encode_asn(*asn, use_4byte_asn));
+                    }
                 }
             }
             path_bytes
@@ -1258,11 +1263,12 @@ pub(super) fn write_path_attribute(attr: &PathAttribute, use_4byte_asn: bool) ->
             // RFC 6793: AS4_PATH always uses 4-byte ASN encoding
             let mut path_bytes = Vec::new();
             for segment in &as_path.segments {
-                path_bytes.push(segment.segment_type as u8);
-                path_bytes.push(segment.segment_len);
-                for asn in &segment.asn_list {
-                    let asn_4byte = asn.to_be_bytes();
-                    path_bytes.extend_from_slice(&asn_4byte);
+                for chunk in segment.asn_list.chunks(MAX_AS_PATH_SEGMENT_LEN) {
+                    path_bytes.push(segment.segment_type as u8);
+                    path_bytes.push(chunk.len() as u8);
+                    for asn in chunk {
+                        path_bytes.extend_from_slice(&asn.to_be_bytes());
+                    }
                 }
             }
             path_bytes
@@ -1606,6 +1612,45 @@ mod tests {
             }
         );
         assert_eq!(offset, 13);
+    }
+
+    #[test]
+    fn test_write_as_path_splits_segments_over_255() {
+        let segment = AsPathSegment {
+            segment_type: AsPathSegmentType::AsSequence,
+            segment_len: u8::MAX,
+            asn_list: (1..=256).collect(),
+        };
+        let attrs = [
+            PathAttribute {
+                flags: PathAttrFlag(PathAttrFlag::TRANSITIVE),
+                value: PathAttrValue::AsPath(AsPath {
+                    segments: vec![segment.clone()],
+                }),
+            },
+            PathAttribute {
+                flags: PathAttrFlag(PathAttrFlag::OPTIONAL | PathAttrFlag::TRANSITIVE),
+                value: PathAttrValue::As4Path(AsPath {
+                    segments: vec![segment],
+                }),
+            },
+        ];
+
+        for attr in &attrs {
+            let bytes = write_path_attribute(attr, true);
+            let (parsed, _) = read_path_attribute(&bytes, DEFAULT_FORMAT).unwrap();
+            let segments = match parsed.unwrap().value {
+                PathAttrValue::AsPath(p) | PathAttrValue::As4Path(p) => p.segments,
+                other => panic!("unexpected attribute {:?}", other),
+            };
+            let lens: Vec<u8> = segments.iter().map(|seg| seg.segment_len).collect();
+            assert_eq!(lens, vec![255, 1]);
+            let asns: Vec<u32> = segments
+                .iter()
+                .flat_map(|seg| seg.asn_list.clone())
+                .collect();
+            assert_eq!(asns, (1..=256).collect::<Vec<u32>>());
+        }
     }
 
     #[test]
