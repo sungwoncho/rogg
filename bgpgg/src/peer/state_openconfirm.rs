@@ -63,7 +63,10 @@ impl Peer {
             }
 
             (BgpState::Established, FsmEvent::BgpKeepaliveReceived) => {
-                self.fsm.timers.reset_hold_timer();
+                // RFC 4271: Reset HoldTimer if negotiated HoldTime is non-zero
+                if self.fsm.timers.hold_time.as_secs() > 0 {
+                    self.fsm.timers.reset_hold_timer();
+                }
                 self.established_at = Some(Instant::now());
                 self.convergence_reported.clear();
                 metric(
