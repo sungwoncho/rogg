@@ -367,56 +367,64 @@ fn build_export_unknown_attrs(path: &Path, ctx: &PeerExportContext) -> Vec<PathA
     }
 }
 
-/// Send a serialized UPDATE to a peer with logging.
-fn send_update(ctx: &PeerExportContext, msg: UpdateMessage, count: usize, label: &str) {
-    let serialized = msg.serialize();
+/// Send withdrawals in as many UPDATEs as needed to fit MAX_MESSAGE_SIZE
+/// (RFC 4271 Section 4). Halves the list until each UPDATE fits.
+fn send_withdraw_updates<T: Clone>(
+    ctx: &PeerExportContext,
+    withdrawn: &[T],
+    build: &impl Fn(Vec<T>) -> UpdateMessage,
+    label: &str,
+) {
+    if withdrawn.is_empty() {
+        return;
+    }
+
+    let serialized = build(withdrawn.to_vec()).serialize();
+    if serialized.len() > MAX_MESSAGE_SIZE as usize {
+        if withdrawn.len() == 1 {
+            warn!(peer_addr = %ctx.peer_addr, size = serialized.len(),
+                  max_size = MAX_MESSAGE_SIZE, "{label} exceed maximum size, not sending");
+            return;
+        }
+        let (first, second) = withdrawn.split_at(withdrawn.len() / 2);
+        send_withdraw_updates(ctx, first, build, label);
+        send_withdraw_updates(ctx, second, build, label);
+        return;
+    }
+
     if let Err(e) = ctx.peer_tx.send(PeerOp::SendUpdate(serialized)) {
         error!(peer_addr = %ctx.peer_addr, error = %e, "failed to send {label} to peer");
     } else {
-        info!(count, peer_addr = %ctx.peer_addr, "propagated {label} to peer");
+        info!(count = withdrawn.len(), peer_addr = %ctx.peer_addr, "propagated {label} to peer");
     }
 }
 
 /// Send withdrawal messages to a peer, splitting IP, LS, and LS-VPN into separate UPDATEs.
 fn send_withdrawals(ctx: &PeerExportContext, withdrawn: Vec<Withdrawal>, format: MessageFormat) {
-    if withdrawn.is_empty() {
-        return;
-    }
-
     let (ip_withdrawn, ls_withdrawn, ls_vpn_withdrawn) = split_withdrawals(&withdrawn);
 
-    if !ip_withdrawn.is_empty() {
-        let count = ip_withdrawn.len();
-        send_update(
-            ctx,
-            UpdateMessage::new_withdraw(ip_withdrawn, format),
-            count,
-            "withdrawals",
-        );
-    }
+    send_withdraw_updates(
+        ctx,
+        &ip_withdrawn,
+        &|batch| UpdateMessage::new_withdraw(batch, format),
+        "withdrawals",
+    );
 
     let ls_afi_safi = AfiSafi::new(Afi::LinkState, Safi::LinkState);
+    send_withdraw_updates(
+        ctx,
+        &ls_withdrawn,
+        &|batch| UpdateMessage::new_ls_withdraw(batch, ls_afi_safi, format),
+        "LS withdrawals",
+    );
+
     let ls_vpn_afi_safi = AfiSafi::new(Afi::LinkState, Safi::LinkStateVpn);
-
-    if !ls_withdrawn.is_empty() {
-        let count = ls_withdrawn.len();
-        send_update(
-            ctx,
-            UpdateMessage::new_ls_withdraw(ls_withdrawn, ls_afi_safi, format),
-            count,
-            "LS withdrawals",
-        );
-    }
-
-    if !ls_vpn_withdrawn.is_empty() {
-        let count = ls_vpn_withdrawn.len();
-        send_update(
-            ctx,
-            UpdateMessage::new_ls_withdraw(ls_vpn_withdrawn, ls_vpn_afi_safi, format),
-            count,
-            "LS-VPN withdrawals",
-        );
-    }
+    send_withdraw_updates(
+        ctx,
+        &ls_vpn_withdrawn,
+        &|batch| UpdateMessage::new_ls_withdraw(batch, ls_vpn_afi_safi, format),
+        "LS-VPN withdrawals",
+    );
 }
 
 /// Batching key: AFI/SAFI + path attributes + local_path_id.
