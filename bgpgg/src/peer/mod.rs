@@ -79,9 +79,9 @@ pub struct PeerCapabilities {
 }
 
 impl PeerCapabilities {
-    /// Check if a specific AFI/SAFI is negotiated
+    /// Check if a specific AFI/SAFI is negotiated, including implicit IPv4 Unicast
     pub fn supports_afi_safi(&self, afi_safi: &AfiSafi) -> bool {
-        self.multiprotocol.contains(afi_safi)
+        self.afi_safis().contains(afi_safi)
     }
 
     /// Check if peer supports 4-byte ASNs (RFC 6793)

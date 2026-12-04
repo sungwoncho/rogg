@@ -798,11 +798,7 @@ impl BgpServer {
             .await
             .map_err(|_| "failed to get peer capabilities".to_string())?;
 
-        if caps.multiprotocol.is_empty() {
-            Err("no negotiated capabilities".to_string())
-        } else {
-            Ok(caps.multiprotocol.into_iter().collect())
-        }
+        Ok(caps.afi_safis())
     }
 
     fn handle_set_peer_graceful_shutdown(
@@ -836,7 +832,8 @@ impl BgpServer {
             .peers
             .get(&peer_ip)
             .and_then(|p| p.established_conn())
-            .map(|conn| conn.negotiated_afi_safis().into_iter().collect())
+            .and_then(|conn| conn.capabilities.as_ref())
+            .map(|caps| caps.afi_safis())
             .unwrap_or_default();
 
         if let Some(cfg) = self.config.find_peer_mut(peer_ip) {

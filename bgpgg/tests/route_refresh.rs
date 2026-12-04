@@ -19,6 +19,7 @@ pub use utils::*;
 
 use bgpgg::bgp::msg::BgpMessage;
 use bgpgg::bgp::msg_route_refresh::RouteRefreshSubtype;
+use bgpgg::grpc::proto::ResetType;
 use std::net::Ipv4Addr;
 
 /// Create server with a passive peer and connect FakePeer with basic route refresh.
@@ -302,4 +303,59 @@ async fn test_eorr_sweeps_all_routes() {
 
     // All routes should be purged
     poll_route_withdrawal(&[&server]).await;
+}
+
+/// RFC 4760: a peer without the Multiprotocol capability still has IPv4
+/// Unicast, so route refresh and ResetPeer must work for it.
+#[tokio::test]
+async fn test_route_refresh_without_multiprotocol() {
+    let mut config = test_config(65001, 1);
+    add_passive_peer(&mut config, "127.0.0.2");
+    let server = start_test_server(config).await;
+    let rr_cap = vec![2, 0];
+    let mut fake = FakePeer::connect_and_handshake(
+        Some("127.0.0.2"),
+        &server,
+        65002,
+        Ipv4Addr::new(2, 2, 2, 2),
+        Some(vec![rr_cap, build_capability_4byte_asn(65002)]),
+    )
+    .await;
+    poll_peer_established(&server, "127.0.0.2").await;
+    apply_permit_all(&server, "127.0.0.2").await;
+
+    announce_route(
+        &server,
+        RouteParams::Ip(Box::new(IpRouteParams {
+            prefix: "10.0.0.0/24".to_string(),
+            next_hop: "127.0.0.2".to_string(),
+            ..Default::default()
+        })),
+    )
+    .await;
+    fake.read_update().await;
+
+    // ROUTE_REFRESH from the peer
+    fake.send_raw(&build_raw_route_refresh(1, 0, 1)).await;
+    fake.read_update().await;
+
+    let reset = |reset_type| {
+        server
+            .client
+            .reset_peer("127.0.0.2".to_string(), reset_type, None, None)
+    };
+
+    reset(ResetType::SoftOut).await.unwrap();
+    fake.read_update().await;
+
+    reset(ResetType::SoftIn).await.unwrap();
+    let msg = fake.read_message().await;
+    assert!(
+        matches!(msg, BgpMessage::RouteRefresh(_)),
+        "Expected ROUTE_REFRESH, got {:?}",
+        msg
+    );
+
+    reset(ResetType::Hard).await.unwrap();
+    fake.read_notification().await;
 }
