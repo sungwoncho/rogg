@@ -1099,7 +1099,7 @@ impl BgpServer {
         let local_config = LocalConfig {
             asn: self.config.asn,
             bgp_id: Ipv4Addr::from(self.local_bgp_id.to_be_bytes()),
-            hold_time: self.config.hold_time_secs as u16,
+            hold_time: u16::try_from(self.config.hold_time_secs).unwrap_or(u16::MAX),
             addr: bind_addr,
             cluster_id: self.config.cluster_id(),
             llgr,
