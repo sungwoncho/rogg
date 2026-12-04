@@ -234,7 +234,7 @@ fn prepend_local_asn(as_path: &[AsPathSegment], local_asn: u32) -> Vec<AsPathSeg
             new_asn_list.extend_from_slice(&first.asn_list);
             new_segments.push(AsPathSegment {
                 segment_type: AsPathSegmentType::AsSequence,
-                segment_len: new_asn_list.len() as u8,
+                segment_len: u8::try_from(new_asn_list.len()).unwrap_or(u8::MAX),
                 asn_list: new_asn_list,
             });
             new_segments.extend_from_slice(&as_path[1..]);
