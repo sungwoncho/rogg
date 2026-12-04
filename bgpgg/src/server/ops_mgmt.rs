@@ -23,8 +23,8 @@ use crate::log::info;
 use crate::net::IpNetwork;
 use crate::peer::PeerOp;
 use crate::policy::sets::{
-    AsPathSet, CommunitySet, ExtCommunitySet, LargeCommunitySet, NeighborSet, PrefixMatch,
-    PrefixSet,
+    AsPathPattern, AsPathSet, CommunitySet, ExtCommunitySet, LargeCommunitySet, NeighborSet,
+    PrefixMatch, PrefixSet,
 };
 use crate::policy::{DefinedSetType, Policy};
 use crate::rib::{PathAttrs, Route, RouteKey};
@@ -35,7 +35,6 @@ use conf::bgp::{
 };
 
 use conf::fs::{list_snapshots, load_snapshot, SnapshotInfo, SNAPSHOT_COUNT};
-use regex::Regex;
 use std::net::{IpAddr, SocketAddr};
 use std::str::FromStr;
 use std::sync::Arc;
@@ -1263,7 +1262,7 @@ impl BgpServer {
             DefinedSetConfig::AsPathSet(config) => {
                 let mut regexes = Vec::new();
                 for pattern in &config.patterns {
-                    match Regex::new(pattern) {
+                    match AsPathPattern::new(pattern) {
                         Ok(r) => regexes.push(r),
                         Err(e) => {
                             let _ =
