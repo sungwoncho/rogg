@@ -281,7 +281,18 @@ impl Peer {
         params: &BgpOpenParams,
     ) -> Result<(), io::Error> {
         let peer_asn = params.peer_asn;
-        let peer_capabilities = &params.peer_capabilities;
+        // RFC 5492 Section 5: after a bare OPEN we advertised nothing, so only
+        // the implicit IPv4 Unicast of base BGP-4 can be in use.
+        let bare_open_caps;
+        let peer_capabilities = if self.capabilities_suppressed {
+            bare_open_caps = PeerCapabilities {
+                multiprotocol: params.peer_capabilities.multiprotocol.clone(),
+                ..Default::default()
+            };
+            &bare_open_caps
+        } else {
+            &params.peer_capabilities
+        };
 
         self.validate_peer_bgp_id(params).await?;
 
@@ -318,7 +329,11 @@ impl Peer {
         });
 
         // Negotiate multiprotocol capabilities (intersection of local and peer)
-        let local_afi_safis = advertised_afi_safis(&self.config);
+        let local_afi_safis = if self.capabilities_suppressed {
+            vec![AfiSafi::new(Afi::Ipv4, Safi::Unicast)]
+        } else {
+            advertised_afi_safis(&self.config)
+        };
         let negotiated_afi_safis =
             negotiate_multiprotocol(&local_afi_safis, &peer_capabilities.multiprotocol);
 
