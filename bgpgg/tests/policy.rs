@@ -1013,3 +1013,68 @@ async fn test_default_import_policy() {
     )
     .await;
 }
+
+/// LOCAL_PREF set by import policy applies to eBGP routes, which carry none.
+/// The default of 100 only fills in when policy leaves it unset.
+#[tokio::test]
+async fn test_import_policy_set_local_pref() {
+    let cases = [(Some(200), 200), (None, 100)];
+
+    for (set_local_pref, expected) in cases {
+        let (hub, [spoke]) = setup_hub_spoke_servers(65001, [65002], PeerConfig::default()).await;
+        let spoke_addr = spoke.address.to_string();
+        apply_export_accept_all(&spoke, &hub.address.to_string()).await;
+
+        hub.client
+            .add_policy(
+                "set-lp".to_string(),
+                vec![StatementConfig {
+                    conditions: None,
+                    actions: Some(ActionsConfig {
+                        local_pref: set_local_pref,
+                        accept: Some(true),
+                        ..Default::default()
+                    }),
+                }],
+            )
+            .await
+            .unwrap();
+        hub.client
+            .set_policy_assignment(
+                spoke_addr,
+                Afi::Ipv4 as u32,
+                Safi::Unicast as u32,
+                "import".to_string(),
+                vec!["set-lp".to_string()],
+                None,
+            )
+            .await
+            .unwrap();
+
+        announce_route(
+            &spoke,
+            RouteParams::Ip(Box::new(IpRouteParams {
+                prefix: "10.1.0.0/24".to_string(),
+                next_hop: "192.168.2.1".to_string(),
+                ..Default::default()
+            })),
+        )
+        .await;
+
+        poll_until(
+            || async {
+                let routes = hub
+                    .client
+                    .list_routes(ListRoutesRequest::default())
+                    .await
+                    .unwrap();
+                routes
+                    .iter()
+                    .flat_map(|route| &route.paths)
+                    .any(|path| path.local_pref == Some(expected))
+            },
+            &format!("hub should have local_pref {expected}"),
+        )
+        .await;
+    }
+}
