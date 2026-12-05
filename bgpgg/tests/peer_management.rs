@@ -383,3 +383,76 @@ async fn test_manual_stop() {
         .await;
     }
 }
+
+/// ManualStop during the idle hold keeps the peer down (RFC 4271 8.2.2)
+#[tokio::test]
+async fn test_manual_stop_in_idle() {
+    for passive_mode in [false, true] {
+        let server = start_test_server(BgpConfig::new(
+            65001,
+            "127.0.0.1:0",
+            Ipv4Addr::new(1, 1, 1, 1),
+            300,
+        ))
+        .await;
+
+        let mut fake_peer = FakePeer::new("127.0.0.2:0", 65002).await;
+        server
+            .client
+            .add_peer(
+                "127.0.0.2".to_string(),
+                Some(SessionConfig {
+                    port: Some(fake_peer.port() as u32),
+                    passive_mode: Some(passive_mode),
+                    idle_hold_time_secs: Some(1),
+                    ..Default::default()
+                }),
+            )
+            .await
+            .unwrap();
+
+        if passive_mode {
+            fake_peer = FakePeer::connect(Some("127.0.0.2"), &server).await;
+        } else {
+            fake_peer.accept().await;
+        }
+        fake_peer
+            .handshake_open(65002, Ipv4Addr::new(2, 2, 2, 2), 300)
+            .await;
+        fake_peer.handshake_keepalive().await;
+        poll_only_peer(&server, BgpState::Established).await;
+
+        // Lose the session, then stop the peer while it waits in Idle
+        fake_peer.stream = None;
+        poll_only_peer(&server, BgpState::Idle).await;
+        server
+            .client
+            .disable_peer("127.0.0.2".to_string())
+            .await
+            .expect("Failed to disable peer");
+
+        // Must outlast the idle hold
+        poll_while(
+            || async {
+                let peers = server.client.get_peers().await.unwrap_or_default();
+                peers.len() == 1
+                    && peers[0].state == BgpState::Idle as i32
+                    && peers[0].admin_state == AdminState::Down as i32
+            },
+            std::time::Duration::from_secs(5),
+            &format!("peer left Idle after ManualStop, passive={}", passive_mode),
+        )
+        .await;
+    }
+}
+
+async fn poll_only_peer(server: &TestServer, state: BgpState) {
+    poll_until(
+        || async {
+            let peers = server.client.get_peers().await.unwrap_or_default();
+            peers.len() == 1 && peers[0].state == state as i32
+        },
+        &format!("Timeout waiting for {:?}", state),
+    )
+    .await;
+}
