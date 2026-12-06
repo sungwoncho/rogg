@@ -1018,6 +1018,22 @@ impl BgpServer {
             enforce_first_as: peer_cfg.enforce_first_as,
         })
     }
+
+    /// Re-run import policy on one peer's stored adj-rib-in for the given families.
+    pub(crate) async fn reevaluate_adj_rib_in(&mut self, peer_ip: IpAddr, afi_safis: &[AfiSafi]) {
+        let Some(adj_rib_in) = self.rib.adj_rib_in(peer_ip) else {
+            return;
+        };
+        let keys: Vec<RouteKey> = afi_safis
+            .iter()
+            .flat_map(|&afi_safi| adj_rib_in.routes(Some(afi_safi)))
+            .map(|route| route.key.clone())
+            .collect();
+        let delta = self.reapply_import_policy(peer_ip, Some(&keys));
+        if delta.has_changes() {
+            self.propagate_routes(delta).await;
+        }
+    }
 }
 
 /// Drop announcements in AFI/SAFIs not negotiated with the peer.
