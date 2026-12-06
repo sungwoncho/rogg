@@ -53,7 +53,7 @@ use crate::net::remove_tcp_md5;
 use crate::net::set_ttl_max;
 use crate::net::{bind_addr_from_ip, peer_ip, IpNetwork};
 use crate::telemetry::Telemetry;
-use ops::ServerOp;
+use ops::{validate_origin, ServerOp};
 use ops_mgmt::MgmtOp;
 use std::collections::{HashMap, HashSet};
 use std::hash::Hash;
@@ -1070,6 +1070,7 @@ impl BgpServer {
 
     fn init_configured_originate_routes(&mut self) {
         let routes = self.config.originate.clone();
+        let local_asn = self.config.asn;
         for entry in &routes {
             let (prefix, next_hop) = match parse_prefix_and_nexthop(&entry.prefix, &entry.nexthop) {
                 Ok(parsed) => parsed,
@@ -1079,10 +1080,11 @@ impl BgpServer {
                     continue;
                 }
             };
-            match self
-                .loc_rib
-                .add_local_route(RouteKey::Prefix(prefix), originate_path_attrs(next_hop))
-            {
+            match self.loc_rib.add_local_route(
+                RouteKey::Prefix(prefix),
+                originate_path_attrs(next_hop),
+                |path| validate_origin(&self.vrp_table, local_asn, &prefix, path),
+            ) {
                 Ok(_) => info!(prefix = %entry.prefix, nexthop = %entry.nexthop,
                                "originated static route"),
                 Err(err) => warn!(prefix = %entry.prefix, ?err,
@@ -1128,6 +1130,7 @@ impl BgpServer {
             info!(prefix = %entry.prefix, "withdrew configured originate");
         }
 
+        let local_asn = self.config.asn;
         for entry in &new.originate {
             let needs_add = match old_by_prefix.get(entry.prefix.as_str()) {
                 Some(old_entry) => old_entry.nexthop != entry.nexthop,
@@ -1144,10 +1147,11 @@ impl BgpServer {
                     continue;
                 }
             };
-            match self
-                .loc_rib
-                .add_local_route(RouteKey::Prefix(prefix), originate_path_attrs(next_hop))
-            {
+            match self.loc_rib.add_local_route(
+                RouteKey::Prefix(prefix),
+                originate_path_attrs(next_hop),
+                |path| validate_origin(&self.vrp_table, local_asn, &prefix, path),
+            ) {
                 Ok(delta) => {
                     self.propagate_routes(delta).await;
                     info!(prefix = %entry.prefix, nexthop = %entry.nexthop,

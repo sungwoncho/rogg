@@ -20,7 +20,7 @@ use crate::bgp::peer::{BgpState, PeerCapabilities, PeerOp, PendingRoute};
 use crate::bgp::policy::{AfiSafiPolicies, PolicyResult};
 use crate::bgp::rib::rib_loc::RouteDelta;
 use crate::bgp::rib::{Path, PathAttrs, RouteKey, RoutePath, DEFAULT_LOCAL_PREF};
-use crate::bgp::rpki::vrp::{Vrp, VrpTable};
+use crate::bgp::rpki::vrp::{RpkiValidation, Vrp, VrpTable};
 use crate::bgp::types::PeerDownReason;
 use crate::bgp::wire::community;
 use crate::bgp::wire::ext_community::is_rpki_state_community;
@@ -952,7 +952,14 @@ impl BgpServer {
             "re-evaluating routes after VRP change"
         );
 
-        let delta = self.reevaluate_routes(self.affected_routes(&affected));
+        let local_asn = self.config.asn;
+        let vrp_table = &self.vrp_table;
+        let mut delta = self
+            .loc_rib
+            .revalidate_local_paths(&affected, |prefix, path| {
+                validate_origin(vrp_table, local_asn, prefix, path)
+            });
+        delta.extend(self.reevaluate_routes(self.affected_routes(&affected)));
         if delta.has_changes() {
             self.propagate_routes(delta).await;
         }
@@ -1127,6 +1134,17 @@ fn has_route_reflector_loop(path: &Path, local_bgp_id: Ipv4Addr, cluster_id: Ipv
     path.cluster_list().contains(&cluster_id)
 }
 
+/// RFC 6811: validate a path's origin AS; an empty AS_PATH means the local AS.
+pub(crate) fn validate_origin(
+    vrp_table: &VrpTable,
+    local_asn: u32,
+    prefix: &IpNetwork,
+    path: &Path,
+) -> RpkiValidation {
+    let origin = path.origin_as().unwrap_or(local_asn);
+    vrp_table.validate(*prefix, origin)
+}
+
 /// Shared import policy evaluation: stamp RPKI validation state, run the
 /// import policies for the route's AFI/SAFI, then set default LOCAL_PREF.
 fn apply_import(
@@ -1137,8 +1155,7 @@ fn apply_import(
     path: &mut Path,
 ) -> bool {
     if let RouteKey::Prefix(prefix) = route_key {
-        let origin = path.origin_as().unwrap_or(local_asn);
-        path.rpki_state = vrp_table.validate(*prefix, origin);
+        path.rpki_state = validate_origin(vrp_table, local_asn, prefix, path);
     }
     let policies = import_policies
         .get(&route_key.afi_safi())

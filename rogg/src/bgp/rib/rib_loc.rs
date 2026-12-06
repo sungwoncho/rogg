@@ -365,15 +365,16 @@ impl<A: PathIdAllocator> LocRib<A> {
         }
     }
 
-    /// Add a locally originated route.
+    /// Add a locally originated route. `validate` stamps its RPKI state.
     /// Returns Err if the route was rejected (e.g. max LS entries reached).
     pub fn add_local_route(
         &mut self,
         key: RouteKey,
         path_attrs: PathAttrs,
+        validate: impl FnOnce(&Path) -> RpkiValidation,
     ) -> Result<RouteDelta, LocRibError> {
         let old_best = self.get_best_path(&key).map(Arc::clone);
-        let path = Arc::new(Path {
+        let mut path = Path {
             local_path_id: None,
             remote_path_id: None,
             stale: false,
@@ -383,8 +384,9 @@ impl<A: PathIdAllocator> LocRib<A> {
                 local_pref: path_attrs.local_pref.or(Some(DEFAULT_LOCAL_PREF)),
                 ..path_attrs
             }),
-        });
-        if !self.upsert_path(key.clone(), path) {
+        };
+        path.rpki_state = validate(&path);
+        if !self.upsert_path(key.clone(), Arc::new(path)) {
             return Err(LocRibError::MaxLsEntriesReached {
                 limit: self.config.max_ls_entries,
             });
@@ -398,6 +400,51 @@ impl<A: PathIdAllocator> LocRib<A> {
             best_changed,
             changed: vec![key],
         })
+    }
+
+    /// Re-validate local paths of the given prefixes after a VRP change.
+    /// Only prefixes whose RPKI state changed are reported in the delta.
+    pub fn revalidate_local_paths<F>(
+        &mut self,
+        prefixes: &HashSet<IpNetwork>,
+        validate: F,
+    ) -> RouteDelta
+    where
+        F: Fn(&IpNetwork, &Path) -> RpkiValidation,
+    {
+        let mut changed = Vec::new();
+        let mut old_best: HashMap<RouteKey, Option<Arc<Path>>> = HashMap::new();
+        for prefix in prefixes {
+            let key = RouteKey::Prefix(*prefix);
+            let best = self.get_best_path(&key).map(Arc::clone);
+            let Some(route) = self.get_route_mut(&key) else {
+                continue;
+            };
+            let mut touched = false;
+            for path in route.paths.iter_mut() {
+                if path.attrs.source != RouteSource::Local {
+                    continue;
+                }
+                let state = validate(prefix, path);
+                if state != path.rpki_state {
+                    Arc::make_mut(path).rpki_state = state;
+                    touched = true;
+                }
+            }
+            if touched {
+                old_best.insert(key.clone(), best);
+                changed.push(key);
+            }
+        }
+        let best_changed = changed
+            .iter()
+            .filter(|key| self.best_path_changed(key, old_best.get(*key).and_then(Option::as_ref)))
+            .cloned()
+            .collect();
+        RouteDelta {
+            best_changed,
+            changed,
+        }
     }
 
     /// Remove a locally originated route
@@ -957,6 +1004,7 @@ mod tests {
                     cluster_list: vec![],
                     ls_attr: None,
                 },
+                |_| RpkiValidation::NotFound,
             )
             .expect("add_local_route should succeed");
         assert_eq!(loc_rib.routes_len(), 1);
@@ -996,6 +1044,7 @@ mod tests {
                     cluster_list: vec![],
                     ls_attr: None,
                 },
+                |_| RpkiValidation::NotFound,
             )
             .expect("add_local_route should succeed");
 
@@ -1300,6 +1349,7 @@ mod tests {
                     cluster_list: vec![],
                     ls_attr: None,
                 },
+                |_| RpkiValidation::NotFound,
             )
             .expect("add_local_route should succeed");
         loc_rib.remove_local_route(&key);
@@ -1980,11 +2030,13 @@ mod tests {
         let nlri1 = test_ls_nlri(1);
         let key1 = ls_key(nlri1);
         let attrs = PathAttrs::clone(&create_test_path(test_peer_ip(), test_bgp_id()).attrs);
-        assert!(loc_rib.add_local_route(key1, attrs.clone()).is_ok());
+        assert!(loc_rib
+            .add_local_route(key1, attrs.clone(), |_| RpkiValidation::NotFound)
+            .is_ok());
 
         let nlri2 = test_ls_nlri(2);
         let key2 = ls_key(nlri2);
-        let result = loc_rib.add_local_route(key2, attrs);
+        let result = loc_rib.add_local_route(key2, attrs, |_| RpkiValidation::NotFound);
         assert!(
             matches!(result, Err(LocRibError::MaxLsEntriesReached { limit: 1 })),
             "expected MaxLsEntriesReached, got {result:?}"
