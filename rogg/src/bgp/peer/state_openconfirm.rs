@@ -67,6 +67,8 @@ impl Peer {
                 self.established_at = Some(Instant::now());
                 self.convergence_reported.clear();
                 self.cancel_gr_restart_timer();
+                self.loc_rib_sent.clear();
+                self.eor_sent.clear();
                 self.metric(
                     metrics::SESSION_ESTABLISHED_COUNT,
                     1,
@@ -569,8 +571,6 @@ mod tests {
             restart_timer: Some(timer),
             eor_received: HashSet::new(),
             afi_safis: HashSet::new(),
-            eor_sent: HashSet::new(),
-            loc_rib_received: HashMap::new(),
         });
 
         peer.process_event(&FsmEvent::BgpKeepaliveReceived)

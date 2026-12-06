@@ -30,7 +30,7 @@ use crate::bgp::wire::utils::ParserError;
 use crate::conf::bgp::{LlgrConfig, PeerConfig};
 use std::collections::{HashMap, HashSet};
 use std::fmt;
-use std::io::{self, Error};
+use std::io::Error;
 use std::net::{IpAddr, SocketAddr};
 
 use std::time::{Duration, Instant};
@@ -52,10 +52,6 @@ pub struct GracefulRestartState {
     pub eor_received: HashSet<AfiSafi>,
     /// AFI/SAFIs the peer advertised GR support for
     pub afi_safis: HashSet<AfiSafi>,
-    /// End-of-RIB markers sent (per AFI/SAFI) - restarting speaker mode
-    pub eor_sent: HashSet<AfiSafi>,
-    /// Track if loc-rib has been received per AFI/SAFI (triggers EOR sending)
-    pub loc_rib_received: HashMap<AfiSafi, bool>,
 }
 
 /// RFC 9494 Section 5: LLGR applies only to families we advertised it for.
@@ -292,6 +288,9 @@ pub struct LocalConfig {
 #[derive(Debug)]
 enum QueuedMessage {
     Update(Vec<u8>),
+    /// End-of-RIB: an UPDATE that advertises no destination, so it doesn't
+    /// start an MRAI window (RFC 4271 Section 9.2.1.1).
+    EndOfRib(Vec<u8>),
     RouteRefresh(Vec<u8>),
 }
 
@@ -551,6 +550,10 @@ pub struct Peer {
     gr_state: Option<GracefulRestartState>,
     /// Accumulated route events awaiting flush to server, in temporal order.
     pending_routes: Vec<PendingRoute>,
+    /// AFI/SAFIs whose initial Loc-RIB dump finished this session.
+    loc_rib_sent: HashSet<AfiSafi>,
+    /// AFI/SAFIs we sent End-of-RIB for this session.
+    eor_sent: HashSet<AfiSafi>,
     /// AFI/SAFIs whose session_convergence was emitted this session.
     convergence_reported: HashSet<AfiSafi>,
 }
@@ -600,6 +603,8 @@ impl Peer {
             capabilities: PeerCapabilities::default(),
             gr_state: None,
             pending_routes: Vec::new(),
+            loc_rib_sent: HashSet::new(),
+            eor_sent: HashSet::new(),
             convergence_reported: HashSet::new(),
         }
     }
@@ -778,8 +783,6 @@ impl Peer {
             restart_timer: Some(timer),
             eor_received: HashSet::new(),
             afi_safis: gr_afi_safis,
-            eor_sent: HashSet::new(),
-            loc_rib_received: HashMap::new(),
         });
 
         info!(peer_ip = %peer_ip, restart_time = restart_time,
@@ -939,20 +942,15 @@ impl Peer {
     /// RFC 4724: "The End-of-RIB marker MUST be sent by a BGP speaker to its peer once
     /// it completes the initial routing update for an address family after the BGP session
     /// is established." This helps routing convergence in general, not just for GR.
-    fn queue_eor_markers(&mut self, afi_safis: &[AfiSafi]) -> Result<(), io::Error> {
-        let gr_state = self
-            .gr_state
-            .as_mut()
-            .ok_or_else(|| io::Error::other("no GR state"))?;
-
+    fn queue_eor_markers(&mut self, afi_safis: &[AfiSafi]) {
         for afi_safi in afi_safis {
             // Skip if already sent
-            if gr_state.eor_sent.contains(afi_safi) {
+            if self.eor_sent.contains(afi_safi) {
                 continue;
             }
 
             // Only send for negotiated AFI/SAFIs
-            if !gr_state.afi_safis.contains(afi_safi) {
+            if !self.capabilities.supports_afi_safi(afi_safi) {
                 continue;
             }
 
@@ -961,12 +959,10 @@ impl Peer {
             let eor_msg = UpdateMessage::new_eor(afi_safi.afi, afi_safi.safi, format);
 
             self.send_queue
-                .push(QueuedMessage::Update(eor_msg.serialize()));
-            gr_state.eor_sent.insert(*afi_safi);
+                .push(QueuedMessage::EndOfRib(eor_msg.serialize()));
+            self.eor_sent.insert(*afi_safi);
             info!(peer_ip = %self.addr, %afi_safi, "queued End-of-RIB marker");
         }
-
-        Ok(())
     }
 
     /// Check if NOTIFICATION can be sent (RFC 4271 8.2.1.5).
@@ -1161,6 +1157,8 @@ pub mod test_helpers {
             capabilities: PeerCapabilities::default(),
             gr_state: None,
             pending_routes: Vec::new(),
+            loc_rib_sent: HashSet::new(),
+            eor_sent: HashSet::new(),
             convergence_reported: HashSet::new(),
         }
     }
