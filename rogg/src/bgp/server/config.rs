@@ -143,7 +143,10 @@ pub fn build_telemetry_sink(config: &BgpConfig) -> Option<Arc<dyn Sink>> {
 }
 
 /// Reject changes to fields that require a daemon restart: identity (asn,
-/// router-id) and the bound listener addresses.
+/// router-id), the bound listener addresses, and the service-level settings
+/// copied into each peer task when it is spawned (hold-time, connect-retry,
+/// cluster-id, llgr). Accepting those would persist a value the running
+/// peers never use.
 fn reject_unsupported_changes(old: &BgpConfig, new: &BgpConfig) -> Result<(), String> {
     if old.asn != new.asn {
         return Err("changing 'asn' requires daemon restart".into());
@@ -156,6 +159,18 @@ fn reject_unsupported_changes(old: &BgpConfig, new: &BgpConfig) -> Result<(), St
     }
     if old.grpc_listen_addr != new.grpc_listen_addr {
         return Err("changing 'grpc-listen-addr' requires daemon restart".into());
+    }
+    if old.hold_time_secs != new.hold_time_secs {
+        return Err("changing 'hold-time' requires daemon restart".into());
+    }
+    if old.connect_retry_secs != new.connect_retry_secs {
+        return Err("changing 'connect-retry' requires daemon restart".into());
+    }
+    if old.cluster_id() != new.cluster_id() {
+        return Err("changing 'cluster-id' requires daemon restart".into());
+    }
+    if old.llgr != new.llgr {
+        return Err("changing 'llgr' requires daemon restart".into());
     }
     Ok(())
 }
