@@ -399,13 +399,6 @@ impl Path {
             _ => {}
         }
 
-        // RFC 4456 Section 9: Prefer shorter CLUSTER_LIST
-        match other.cluster_list().len().cmp(&self.cluster_list().len()) {
-            Ordering::Greater => return Ordering::Greater,
-            Ordering::Less => return Ordering::Less,
-            Ordering::Equal => {}
-        }
-
         // RFC 4456 Section 9: Use ORIGINATOR_ID instead of BGP ID for iBGP tie-breaking
         if let (
             RouteSource::Ibgp {
@@ -425,6 +418,13 @@ impl Path {
                 Ordering::Less => return Ordering::Less,
                 Ordering::Equal => {}
             }
+        }
+
+        // RFC 4456 Section 9: Prefer shorter CLUSTER_LIST, after ORIGINATOR_ID
+        match other.cluster_list().len().cmp(&self.cluster_list().len()) {
+            Ordering::Greater => return Ordering::Greater,
+            Ordering::Less => return Ordering::Less,
+            Ordering::Equal => {}
         }
 
         // Step 7: If both paths are external, prefer the route from the BGP speaker
@@ -841,6 +841,26 @@ mod tests {
         path1.attrs_mut().cluster_list = vec![test_bgp_id(1)];
         path2.attrs_mut().cluster_list = vec![test_bgp_id(1), test_bgp_id(2)];
 
+        assert_eq!(path1.best_path_cmp(&path2), Ordering::Greater);
+    }
+
+    #[test]
+    fn test_originator_id_before_cluster_list() {
+        // RFC 4456 Section 9: ORIGINATOR_ID is compared before CLUSTER_LIST length
+        let mut path1 = make_base_path();
+        let mut path2 = make_base_path();
+        for (path, ip, id, cluster_len) in [(&mut path1, 1, 1, 2), (&mut path2, 2, 9, 1)] {
+            let attrs = path.attrs_mut();
+            attrs.source = RouteSource::Ibgp {
+                peer_ip: test_ip(ip),
+                bgp_id: test_bgp_id(ip),
+                rr_client: false,
+            };
+            attrs.originator_id = Some(test_bgp_id(id));
+            attrs.cluster_list = (0..cluster_len).map(|i| test_bgp_id(100 + i)).collect();
+        }
+
+        // path1 has the lower ORIGINATOR_ID despite the longer CLUSTER_LIST
         assert_eq!(path1.best_path_cmp(&path2), Ordering::Greater);
     }
 
