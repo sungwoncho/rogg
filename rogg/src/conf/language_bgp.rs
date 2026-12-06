@@ -429,8 +429,12 @@ impl fmt::Display for Setting {
 impl fmt::Display for FamilyDirective {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            FamilyDirective::ExportPolicy(name) => write!(f, "export policy {}", name),
-            FamilyDirective::ImportPolicy(name) => write!(f, "import policy {}", name),
+            FamilyDirective::ExportPolicy(name) => {
+                write!(f, "export policy {}", quote_if_needed(name))
+            }
+            FamilyDirective::ImportPolicy(name) => {
+                write!(f, "import policy {}", quote_if_needed(name))
+            }
             FamilyDirective::MaxPrefix { limit, action } => match action {
                 MaxPrefixActionKind::Terminate => write!(f, "max-prefix {}", limit),
                 MaxPrefixActionKind::Discard => {
@@ -448,7 +452,9 @@ impl fmt::Display for FamilyDirective {
 impl fmt::Display for PolicyRule {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            PolicyRule::Match { set_name, action } => write!(f, "match {} {}", set_name, action),
+            PolicyRule::Match { set_name, action } => {
+                write!(f, "match {} {}", quote_if_needed(set_name), action)
+            }
             PolicyRule::Default { action } => write!(f, "default {}", action),
             PolicyRule::Statement(block) => write!(f, "{}", block),
         }
@@ -472,7 +478,7 @@ impl fmt::Display for FamilyBlock {
 
 impl fmt::Display for PolicyBlock {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        writeln!(f, "policy {} {{", self.name)?;
+        writeln!(f, "policy {} {{", quote_if_needed(&self.name))?;
         for rule in &self.rules {
             match rule {
                 PolicyRule::Statement(block) => {
@@ -490,7 +496,7 @@ impl fmt::Display for PolicyBlock {
 impl fmt::Display for StatementBlock {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match &self.name {
-            Some(name) => writeln!(f, "statement {} {{", name)?,
+            Some(name) => writeln!(f, "statement {} {{", quote_if_needed(name))?,
             None => writeln!(f, "statement {{")?,
         }
         for m in &self.matches {
@@ -516,9 +522,9 @@ impl fmt::Display for StatementBlock {
 impl fmt::Display for MatchSetRef {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self.option {
-            MatchOptionKind::Any => write!(f, "{}", self.set_name),
-            MatchOptionKind::All => write!(f, "{} all", self.set_name),
-            MatchOptionKind::Invert => write!(f, "{} invert", self.set_name),
+            MatchOptionKind::Any => write!(f, "{}", quote_if_needed(&self.set_name)),
+            MatchOptionKind::All => write!(f, "{} all", quote_if_needed(&self.set_name)),
+            MatchOptionKind::Invert => write!(f, "{} invert", quote_if_needed(&self.set_name)),
         }
     }
 }
@@ -587,7 +593,7 @@ fn rpki_validation_to_str(v: RpkiValidationKind) -> &'static str {
 
 impl fmt::Display for PrefixListBlock {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        writeln!(f, "prefix-list {} {{", self.name)?;
+        writeln!(f, "prefix-list {} {{", quote_if_needed(&self.name))?;
         for entry in &self.prefixes {
             writeln!(f, "  {}", entry)?;
         }
@@ -616,7 +622,7 @@ impl fmt::Display for PrefixListEntry {
 
 impl fmt::Display for NeighborSetBlock {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        writeln!(f, "neighbor-set {} {{", self.name)?;
+        writeln!(f, "neighbor-set {} {{", quote_if_needed(&self.name))?;
         for entry in &self.neighbors {
             writeln!(f, "  {}", entry)?;
         }
@@ -626,7 +632,7 @@ impl fmt::Display for NeighborSetBlock {
 
 impl fmt::Display for AsPathSetBlock {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        writeln!(f, "as-path-set {} {{", self.name)?;
+        writeln!(f, "as-path-set {} {{", quote_if_needed(&self.name))?;
         for pattern in &self.patterns {
             // AS-path patterns can contain whitespace; emit them quoted so the
             // tokenizer treats each one as a single token on parse.
@@ -638,7 +644,7 @@ impl fmt::Display for AsPathSetBlock {
 
 impl fmt::Display for CommunitySetBlock {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        writeln!(f, "community-set {} {{", self.name)?;
+        writeln!(f, "community-set {} {{", quote_if_needed(&self.name))?;
         for entry in &self.communities {
             writeln!(f, "  {}", entry)?;
         }
@@ -648,7 +654,7 @@ impl fmt::Display for CommunitySetBlock {
 
 impl fmt::Display for ExtCommunitySetBlock {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        writeln!(f, "ext-community-set {} {{", self.name)?;
+        writeln!(f, "ext-community-set {} {{", quote_if_needed(&self.name))?;
         for entry in &self.ext_communities {
             writeln!(f, "  {}", entry)?;
         }
@@ -658,7 +664,7 @@ impl fmt::Display for ExtCommunitySetBlock {
 
 impl fmt::Display for LargeCommunitySetBlock {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        writeln!(f, "large-community-set {} {{", self.name)?;
+        writeln!(f, "large-community-set {} {{", quote_if_needed(&self.name))?;
         for entry in &self.large_communities {
             writeln!(f, "  {}", entry)?;
         }
