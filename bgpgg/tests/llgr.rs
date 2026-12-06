@@ -17,49 +17,57 @@
 mod utils;
 pub use utils::*;
 
-use bgpgg::bgp::multiprotocol::{Afi, AfiSafi, Safi};
 use bgpgg::grpc::proto::{
     AfiSafi as ProtoAfiSafi, BgpState, GracefulRestartConfig, ListRoutesRequest,
     LlgrConfig as ProtoLlgrConfig, SessionConfig,
 };
-use conf::bgp::LlgrConfig;
 use std::net::Ipv4Addr;
 
 const LLGR_STALE: u32 = 0xFFFF0006;
 const NO_LLGR: u32 = 0xFFFF0007;
 
 /// Helper: create a server with a passive peer configured for GR + LLGR.
+/// Added over gRPC since rogg.conf cannot express LLGR.
 /// idle_hold_time=0 ensures peer re-accepts connections immediately after disconnect.
 async fn setup_llgr_server(
     gr_restart_time: u16,
-    llgr_stale_time: u32,
+    llgr: Option<ProtoLlgrConfig>,
     peer_ip: &str,
 ) -> TestServer {
-    let ipv4_unicast = AfiSafi::new(Afi::Ipv4, Safi::Unicast);
-    let mut config = test_config(65001, 1);
-    config
-        .insert_peer(conf::bgp::PeerConfig {
-            address: peer_ip.to_string(),
-            passive_mode: true,
-            idle_hold_time_secs: Some(0),
-            graceful_restart: conf::bgp::GracefulRestartConfig {
-                enabled: true,
-                restart_time: gr_restart_time,
-            },
-            llgr: Some(LlgrConfig {
-                enabled: true,
-                stale_time: Some(llgr_stale_time),
-                afi_safis: Some(vec![ipv4_unicast]),
+    let server = start_test_server(test_config(65001, 1)).await;
+    server
+        .client
+        .add_peer(
+            peer_ip.to_string(),
+            Some(SessionConfig {
+                passive_mode: Some(true),
+                idle_hold_time_secs: Some(0),
+                graceful_restart: Some(GracefulRestartConfig {
+                    enabled: Some(true),
+                    restart_time_secs: Some(gr_restart_time.into()),
+                }),
+                llgr,
+                ..Default::default()
             }),
-            ..Default::default()
-        })
+        )
+        .await
         .unwrap();
-    start_test_server(config).await
+    server
+}
+
+/// Helper: LLGR config for a single unicast family (AFI 1 = IPv4, 2 = IPv6).
+fn llgr_config(afi: u32, stale_time: u32) -> Option<ProtoLlgrConfig> {
+    Some(ProtoLlgrConfig {
+        enabled: Some(true),
+        stale_time_secs: Some(stale_time),
+        afi_safis: vec![ProtoAfiSafi { afi, safi: 1 }],
+    })
 }
 
 /// Helper: create server + handshake FakePeer with GR+LLGR.
 async fn setup_llgr(gr_restart_time: u16, llgr_stale_time: u32) -> (TestServer, FakePeer) {
-    let server = setup_llgr_server(gr_restart_time, llgr_stale_time, "127.0.0.2").await;
+    let llgr = llgr_config(1, llgr_stale_time);
+    let server = setup_llgr_server(gr_restart_time, llgr, "127.0.0.2").await;
     let fake = FakePeer::connect_and_handshake_llgr(
         Some("127.0.0.2"),
         &server,
@@ -749,4 +757,70 @@ async fn test_llgr_consecutive_restart() {
         Duration::from_secs(5),
     )
     .await;
+}
+
+#[tokio::test]
+async fn test_disable_peer_flushes_stale_routes() {
+    // (phase, gr_restart_time, llgr_stale_time)
+    let cases = [("GR", 120, 0), ("LLGR", 1, 600)];
+
+    for (phase, gr_restart_time, llgr_stale_time) in cases {
+        let (server, mut fake) = setup_llgr(gr_restart_time, llgr_stale_time).await;
+        announce_default_route(&server, &mut fake, Ipv4Addr::new(127, 0, 0, 2)).await;
+        drop(fake);
+
+        if llgr_stale_time > 0 {
+            poll_llgr_stale(&server, "10.0.0.0/24").await;
+        } else {
+            poll_peer_not_established(&server, "127.0.0.2").await;
+        }
+
+        server
+            .client
+            .disable_peer("127.0.0.2".to_string())
+            .await
+            .unwrap();
+        poll_routes_swept(
+            &server,
+            &format!("{phase}: stale route not removed on DisablePeer"),
+            Duration::from_secs(5),
+        )
+        .await;
+    }
+}
+
+/// RFC 9494 Section 5: the peer's capability alone must not enable LLGR.
+#[tokio::test]
+async fn test_llgr_requires_local_config() {
+    // (name, local LLGR config, GR restart time)
+    let cases = [
+        ("no_config", None, 1),
+        ("no_config_restart_time_zero", None, 0),
+        ("other_family_only", llgr_config(2, 600), 1),
+    ];
+
+    for (name, llgr, gr_restart_time) in cases {
+        let server = setup_llgr_server(gr_restart_time, llgr, "127.0.0.2").await;
+        let mut fake = FakePeer::connect_and_handshake_llgr(
+            Some("127.0.0.2"),
+            &server,
+            65002,
+            Ipv4Addr::new(2, 2, 2, 2),
+            gr_restart_time,
+            600,
+        )
+        .await;
+        poll_peer_established(&server, "127.0.0.2").await;
+        apply_import_accept_all(&server, "127.0.0.2").await;
+        announce_default_route(&server, &mut fake, Ipv4Addr::new(127, 0, 0, 2)).await;
+
+        drop(fake);
+
+        poll_routes_swept(
+            &server,
+            &format!("{name}: route kept past the GR restart time"),
+            Duration::from_secs(5),
+        )
+        .await;
+    }
 }

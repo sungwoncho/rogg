@@ -1037,7 +1037,7 @@ impl BgpServer {
                 }
             };
             let delta = self.loc_rib.remove_local_route(&RouteKey::Prefix(prefix));
-            self.propagate_routes(delta, None).await;
+            self.propagate_routes(delta).await;
             info!(prefix = %entry.prefix, "withdrew configured originate");
         }
 
@@ -1062,7 +1062,7 @@ impl BgpServer {
                 .add_local_route(RouteKey::Prefix(prefix), originate_path_attrs(next_hop))
             {
                 Ok(delta) => {
-                    self.propagate_routes(delta, None).await;
+                    self.propagate_routes(delta).await;
                     info!(prefix = %entry.prefix, nexthop = %entry.nexthop,
                           "originated configured route");
                 }
@@ -1099,7 +1099,7 @@ impl BgpServer {
         let local_config = LocalConfig {
             asn: self.config.asn,
             bgp_id: Ipv4Addr::from(self.local_bgp_id.to_be_bytes()),
-            hold_time: self.config.hold_time_secs as u16,
+            hold_time: self.config.hold_time_secs,
             addr: bind_addr,
             cluster_id: self.config.cluster_id(),
             llgr,
@@ -1192,7 +1192,7 @@ impl BgpServer {
         self.peers.remove(&peer_ip);
 
         let delta = self.loc_rib.remove_routes_from_peer(peer_ip);
-        self.propagate_routes(delta, None).await;
+        self.propagate_routes(delta).await;
 
         info!(%peer_ip, "peer removed");
     }

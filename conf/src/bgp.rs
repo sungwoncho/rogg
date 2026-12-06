@@ -968,7 +968,7 @@ pub struct ActionsConfig {
     #[serde(default)]
     pub reject: Option<bool>,
     #[serde(default)]
-    pub local_pref: Option<LocalPrefActionConfig>,
+    pub local_pref: Option<u32>,
     #[serde(default)]
     pub med: Option<MedActionConfig>,
     #[serde(default)]
@@ -979,16 +979,6 @@ pub struct ActionsConfig {
     pub large_community: Option<LargeCommunityActionConfig>,
     #[serde(default)]
     pub set_rpki_state: Option<RpkiValidationConfig>,
-}
-
-/// Local preference action
-#[derive(Debug, Clone, Deserialize, Serialize)]
-#[serde(untagged)]
-pub enum LocalPrefActionConfig {
-    /// Simple set: local-pref: 200
-    Set(u32),
-    /// Force override: local-pref: { value: 200, force: true }
-    Force { value: u32, force: bool },
 }
 
 /// MED action
@@ -1080,7 +1070,7 @@ pub struct BgpConfig {
     #[serde(default = "default_grpc_listen_addr")]
     pub grpc_listen_addr: String,
     #[serde(default = "default_hold_time")]
-    pub hold_time_secs: u64,
+    pub hold_time_secs: u16,
     #[serde(default = "default_connect_retry_time")]
     pub connect_retry_secs: u64,
     #[serde(default)]
@@ -1135,7 +1125,10 @@ fn default_grpc_listen_addr() -> String {
     "127.0.0.1:50051".to_string()
 }
 
-fn default_hold_time() -> u64 {
+/// RFC 4271 Section 4.2: Hold Time is 0 or at least 3 seconds.
+pub const MIN_HOLD_TIME_SECS: u16 = 3;
+
+fn default_hold_time() -> u16 {
     180
 }
 
@@ -1149,7 +1142,7 @@ fn default_log_level() -> String {
 
 impl BgpConfig {
     /// Create a new configuration
-    pub fn new(asn: u32, listen_addr: &str, router_id: Ipv4Addr, hold_time_secs: u64) -> Self {
+    pub fn new(asn: u32, listen_addr: &str, router_id: Ipv4Addr, hold_time_secs: u16) -> Self {
         BgpConfig {
             asn,
             listen_addr: listen_addr.to_string(),
@@ -1282,6 +1275,13 @@ impl BgpConfig {
         }
         if !has_router_id {
             return Err("missing required field 'router-id'".into());
+        }
+        if (1..MIN_HOLD_TIME_SECS).contains(&config.hold_time_secs) {
+            return Err(format!(
+                "hold-time must be 0 or at least {}, got {}",
+                MIN_HOLD_TIME_SECS, config.hold_time_secs
+            )
+            .into());
         }
         // RFC 6286 2.2: a zero BGP Identifier is rejected by every peer
         if config.router_id.is_unspecified() {
@@ -1867,16 +1867,7 @@ fn apply_match_clause(
 
 fn apply_set_clause(actions: &mut ActionsConfig, clause: &SetClause) {
     match clause {
-        SetClause::LocalPref { value, force } => {
-            actions.local_pref = Some(if *force {
-                LocalPrefActionConfig::Force {
-                    value: *value,
-                    force: true,
-                }
-            } else {
-                LocalPrefActionConfig::Set(*value)
-            });
-        }
+        SetClause::LocalPref(value) => actions.local_pref = Some(*value),
         SetClause::Med(MedSet::Set(v)) => actions.med = Some(MedActionConfig::Set(*v)),
         SetClause::Med(MedSet::Remove) => {
             actions.med = Some(MedActionConfig::Remove { remove: true })
@@ -2082,17 +2073,8 @@ fn statement_config_to_block(stmt: &StatementConfig) -> Option<StatementBlock> {
 
     let mut sets = Vec::new();
     let acts = &stmt.actions;
-    if let Some(lp) = &acts.local_pref {
-        sets.push(match lp {
-            LocalPrefActionConfig::Set(v) => SetClause::LocalPref {
-                value: *v,
-                force: false,
-            },
-            LocalPrefActionConfig::Force { value, force } => SetClause::LocalPref {
-                value: *value,
-                force: *force,
-            },
-        });
+    if let Some(value) = acts.local_pref {
+        sets.push(SetClause::LocalPref(value));
     }
     if let Some(med) = &acts.med {
         sets.push(SetClause::Med(match med {
@@ -2853,10 +2835,7 @@ service bgp {
                 actions: ActionsConfig {
                     accept: Some(true),
                     reject: None,
-                    local_pref: Some(LocalPrefActionConfig::Force {
-                        value: 200,
-                        force: true,
-                    }),
+                    local_pref: Some(200),
                     med: Some(MedActionConfig::Set(100)),
                     community: Some(CommunityActionConfig {
                         operation: "add".to_string(),
@@ -2909,10 +2888,7 @@ service bgp {
         // Actions
         let acts = &stmt.actions;
         assert_eq!(acts.accept, Some(true));
-        assert!(matches!(
-            acts.local_pref,
-            Some(LocalPrefActionConfig::Force { value: 200, .. })
-        ));
+        assert_eq!(acts.local_pref, Some(200));
         assert!(matches!(acts.med, Some(MedActionConfig::Set(100))));
         let comm = acts.community.as_ref().expect("community");
         assert_eq!(comm.operation, "add");
@@ -3423,6 +3399,28 @@ service bgp {
         assert_eq!(config.log_level, "debug");
         assert_eq!(config.hold_time_secs, 90);
         assert_eq!(config.connect_retry_secs, 10);
+    }
+
+    #[test]
+    fn test_from_conf_hold_time_range() {
+        // (configured, parsed value or None if rejected)
+        let cases = [
+            ("0", Some(0)),
+            ("1", None),
+            ("2", None),
+            ("3", Some(3)),
+            ("65535", Some(65535)),
+            ("65536", None),
+        ];
+        for (hold_time, expected) in cases {
+            let input = format!(
+                "service bgp {{\n  asn 65001\n  router-id 1.1.1.1\n  hold-time {hold_time}\n}}"
+            );
+            let parsed = BgpConfig::from_conf_str(&input)
+                .ok()
+                .map(|config| config.hold_time_secs);
+            assert_eq!(parsed, expected, "hold-time {hold_time}");
+        }
     }
 
     #[test]

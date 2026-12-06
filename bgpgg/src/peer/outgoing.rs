@@ -27,7 +27,6 @@ use crate::bgp::msg_update_types::{
 use crate::bgp::multiprotocol::{Afi, AfiSafi, Safi};
 use crate::log::{error, info, warn};
 use crate::net::IpNetwork;
-use crate::peer::BgpState;
 use crate::peer::PeerCapabilities;
 use crate::peer::PeerOp;
 use crate::policy::{AfiSafiPolicies, PolicyResult};
@@ -168,23 +167,6 @@ fn should_filter_by_community(communities: &[u32], local_asn: u32, peer_asn: u32
     is_ebgp && (communities.contains(&NO_EXPORT) || communities.contains(&NO_EXPORT_SUBCONFED))
 }
 
-/// Check if we should propagate routes to this peer
-pub fn should_propagate_to_peer(
-    peer_addr: IpAddr,
-    peer_state: BgpState,
-    originating_peer: Option<IpAddr>,
-) -> bool {
-    // Skip the peer that sent us the original update (if any)
-    if let Some(orig_peer) = originating_peer {
-        if peer_addr == orig_peer {
-            return false;
-        }
-    }
-
-    // Only send to established peers
-    peer_state == BgpState::Established
-}
-
 /// Build AS path for export to a peer
 /// RFC 4271 Section 5.1.2:
 /// - Local routes to eBGP: [local_asn]
@@ -207,7 +189,6 @@ pub fn build_export_as_path(path: &Path, ctx: &PeerExportContext) -> Vec<AsPathS
             // eBGP: AS_PATH = [local_asn]
             vec![AsPathSegment {
                 segment_type: AsPathSegmentType::AsSequence,
-                segment_len: 1,
                 asn_list: vec![ctx.local_asn],
             }]
         } else {
@@ -234,7 +215,6 @@ fn prepend_local_asn(as_path: &[AsPathSegment], local_asn: u32) -> Vec<AsPathSeg
             new_asn_list.extend_from_slice(&first.asn_list);
             new_segments.push(AsPathSegment {
                 segment_type: AsPathSegmentType::AsSequence,
-                segment_len: new_asn_list.len() as u8,
                 asn_list: new_asn_list,
             });
             new_segments.extend_from_slice(&as_path[1..]);
@@ -242,7 +222,6 @@ fn prepend_local_asn(as_path: &[AsPathSegment], local_asn: u32) -> Vec<AsPathSeg
             // First segment is AS_SET, create new AS_SEQUENCE segment
             new_segments.push(AsPathSegment {
                 segment_type: AsPathSegmentType::AsSequence,
-                segment_len: 1,
                 asn_list: vec![local_asn],
             });
             new_segments.extend_from_slice(as_path);
@@ -251,7 +230,6 @@ fn prepend_local_asn(as_path: &[AsPathSegment], local_asn: u32) -> Vec<AsPathSeg
         // Empty AS_PATH, create new AS_SEQUENCE
         new_segments.push(AsPathSegment {
             segment_type: AsPathSegmentType::AsSequence,
-            segment_len: 1,
             asn_list: vec![local_asn],
         });
     }
@@ -367,55 +345,32 @@ fn build_export_unknown_attrs(path: &Path, ctx: &PeerExportContext) -> Vec<PathA
     }
 }
 
-/// Send a serialized UPDATE to a peer with logging.
-fn send_update(ctx: &PeerExportContext, msg: UpdateMessage, count: usize, label: &str) {
-    let serialized = msg.serialize();
-    if let Err(e) = ctx.peer_tx.send(PeerOp::SendUpdate(serialized)) {
-        error!(peer_addr = %ctx.peer_addr, error = %e, "failed to send {label} to peer");
-    } else {
-        info!(count, peer_addr = %ctx.peer_addr, "propagated {label} to peer");
-    }
-}
-
-/// Send withdrawal messages to a peer, splitting IP, LS, and LS-VPN into separate UPDATEs.
+/// Send withdrawal messages to a peer: IP, LS, and LS-VPN in separate UPDATEs,
+/// each split to fit MAX_MESSAGE_SIZE.
 fn send_withdrawals(ctx: &PeerExportContext, withdrawn: Vec<Withdrawal>, format: MessageFormat) {
-    if withdrawn.is_empty() {
-        return;
-    }
-
+    let count = withdrawn.len();
     let (ip_withdrawn, ls_withdrawn, ls_vpn_withdrawn) = split_withdrawals(&withdrawn);
+    let ls = AfiSafi::new(Afi::LinkState, Safi::LinkState);
+    let ls_vpn = AfiSafi::new(Afi::LinkState, Safi::LinkStateVpn);
 
-    if !ip_withdrawn.is_empty() {
-        let count = ip_withdrawn.len();
-        send_update(
-            ctx,
-            UpdateMessage::new_withdraw(ip_withdrawn, format),
-            count,
-            "withdrawals",
-        );
+    let updates = UpdateMessage::new_withdraws(ip_withdrawn, format)
+        .into_iter()
+        .chain(UpdateMessage::new_ls_withdraws(ls_withdrawn, ls, format))
+        .chain(UpdateMessage::new_ls_withdraws(
+            ls_vpn_withdrawn,
+            ls_vpn,
+            format,
+        ));
+    let mut sent = 0;
+    for update in updates {
+        if let Err(e) = ctx.peer_tx.send(PeerOp::SendUpdate(update.serialize())) {
+            error!(peer_addr = %ctx.peer_addr, error = %e, "failed to send withdrawals to peer");
+            return;
+        }
+        sent += 1;
     }
-
-    let ls_afi_safi = AfiSafi::new(Afi::LinkState, Safi::LinkState);
-    let ls_vpn_afi_safi = AfiSafi::new(Afi::LinkState, Safi::LinkStateVpn);
-
-    if !ls_withdrawn.is_empty() {
-        let count = ls_withdrawn.len();
-        send_update(
-            ctx,
-            UpdateMessage::new_ls_withdraw(ls_withdrawn, ls_afi_safi, format),
-            count,
-            "LS withdrawals",
-        );
-    }
-
-    if !ls_vpn_withdrawn.is_empty() {
-        let count = ls_vpn_withdrawn.len();
-        send_update(
-            ctx,
-            UpdateMessage::new_ls_withdraw(ls_vpn_withdrawn, ls_vpn_afi_safi, format),
-            count,
-            "LS-VPN withdrawals",
-        );
+    if sent > 0 {
+        info!(count, updates = sent, peer_addr = %ctx.peer_addr, "propagated withdrawals to peer");
     }
 }
 
@@ -894,7 +849,6 @@ mod tests {
     fn as_seq(asns: Vec<u32>) -> AsPathSegment {
         AsPathSegment {
             segment_type: AsPathSegmentType::AsSequence,
-            segment_len: asns.len() as u8,
             asn_list: asns,
         }
     }
@@ -966,37 +920,6 @@ mod tests {
     }
 
     #[test]
-    fn test_should_propagate_to_peer() {
-        // Should propagate to established peer when no originating peer
-        assert!(should_propagate_to_peer(
-            test_ip(2),
-            BgpState::Established,
-            None
-        ));
-
-        // Should propagate to established peer when different from originating peer
-        assert!(should_propagate_to_peer(
-            test_ip(2),
-            BgpState::Established,
-            Some(test_ip(1))
-        ));
-
-        // Should NOT propagate to same peer that sent the route
-        assert!(!should_propagate_to_peer(
-            test_ip(2),
-            BgpState::Established,
-            Some(test_ip(2))
-        ));
-
-        // Should NOT propagate to non-established peer
-        assert!(!should_propagate_to_peer(
-            test_ip(3),
-            BgpState::Connect,
-            Some(test_ip(1))
-        ));
-    }
-
-    #[test]
     fn test_build_export_as_path() {
         struct TestCase {
             name: &'static str,
@@ -1031,7 +954,6 @@ mod tests {
                 name: "learned route to eBGP: prepend local ASN",
                 path_as_path: vec![AsPathSegment {
                     segment_type: AsPathSegmentType::AsSequence,
-                    segment_len: 2,
                     asn_list: vec![65001, 65002],
                 }],
                 path_source: RouteSource::Ebgp {
@@ -1047,7 +969,6 @@ mod tests {
                 name: "learned route to iBGP: preserve AS_PATH",
                 path_as_path: vec![AsPathSegment {
                     segment_type: AsPathSegmentType::AsSequence,
-                    segment_len: 1,
                     asn_list: vec![65003],
                 }],
                 path_source: RouteSource::Ibgp {
@@ -1064,7 +985,6 @@ mod tests {
                 name: "RS client: preserve AS_PATH (no prepending)",
                 path_as_path: vec![AsPathSegment {
                     segment_type: AsPathSegmentType::AsSequence,
-                    segment_len: 2,
                     asn_list: vec![65001, 65002],
                 }],
                 path_source: RouteSource::Ebgp {
@@ -1121,7 +1041,6 @@ mod tests {
             RouteSource::Local,
             vec![AsPathSegment {
                 segment_type: AsPathSegmentType::AsSequence,
-                segment_len: 1,
                 asn_list: vec![65000],
             }],
             NextHopAddr::Ipv4(Ipv4Addr::new(192, 168, 1, 1)),
@@ -1131,7 +1050,6 @@ mod tests {
             RouteSource::Local,
             vec![AsPathSegment {
                 segment_type: AsPathSegmentType::AsSequence,
-                segment_len: 1,
                 asn_list: vec![65000],
             }],
             NextHopAddr::Ipv4(Ipv4Addr::new(192, 168, 1, 2)),
@@ -1195,12 +1113,10 @@ mod tests {
             vec![
                 AsPathSegment {
                     segment_type: AsPathSegmentType::AsSequence,
-                    segment_len: 2,
                     asn_list: vec![65001, 65002],
                 },
                 AsPathSegment {
                     segment_type: AsPathSegmentType::AsSet,
-                    segment_len: 3,
                     asn_list: vec![65003, 65004, 65005],
                 },
             ],
@@ -1228,12 +1144,10 @@ mod tests {
             vec![
                 AsPathSegment {
                     segment_type: AsPathSegmentType::AsSet,
-                    segment_len: 2,
                     asn_list: vec![65001, 65002],
                 },
                 AsPathSegment {
                     segment_type: AsPathSegmentType::AsSequence,
-                    segment_len: 1,
                     asn_list: vec![65003],
                 },
             ],
@@ -1263,12 +1177,10 @@ mod tests {
             vec![
                 AsPathSegment {
                     segment_type: AsPathSegmentType::AsSequence,
-                    segment_len: 2,
                     asn_list: vec![65001, 65002],
                 },
                 AsPathSegment {
                     segment_type: AsPathSegmentType::AsSet,
-                    segment_len: 3,
                     asn_list: vec![65003, 65004, 65005],
                 },
             ],
@@ -1512,7 +1424,6 @@ mod tests {
                 name: "local route with non-empty AS_PATH to eBGP",
                 as_path: vec![AsPathSegment {
                     segment_type: AsPathSegmentType::AsSequence,
-                    segment_len: 1,
                     asn_list: vec![65099], // Different from local_asn
                 }],
                 source: RouteSource::Local,
@@ -1526,7 +1437,6 @@ mod tests {
                 name: "route from our AS to iBGP",
                 as_path: vec![AsPathSegment {
                     segment_type: AsPathSegmentType::AsSequence,
-                    segment_len: 1,
                     asn_list: vec![65001],
                 }],
                 source: RouteSource::Ibgp {
@@ -1543,7 +1453,6 @@ mod tests {
                 name: "route from our AS to eBGP",
                 as_path: vec![AsPathSegment {
                     segment_type: AsPathSegmentType::AsSequence,
-                    segment_len: 1,
                     asn_list: vec![65001],
                 }],
                 source: RouteSource::Ibgp {
@@ -1561,7 +1470,6 @@ mod tests {
                 name: "route from external AS to iBGP",
                 as_path: vec![AsPathSegment {
                     segment_type: AsPathSegmentType::AsSequence,
-                    segment_len: 1,
                     asn_list: vec![65000],
                 }],
                 source: RouteSource::Ibgp {
@@ -1578,7 +1486,6 @@ mod tests {
                 name: "route from external AS to eBGP (must strip MED)",
                 as_path: vec![AsPathSegment {
                     segment_type: AsPathSegmentType::AsSequence,
-                    segment_len: 1,
                     asn_list: vec![65000],
                 }],
                 source: RouteSource::Ibgp {
@@ -1596,7 +1503,6 @@ mod tests {
                 name: "AS_SET as first segment to eBGP (must strip MED)",
                 as_path: vec![AsPathSegment {
                     segment_type: AsPathSegmentType::AsSet,
-                    segment_len: 2,
                     asn_list: vec![65001, 65003],
                 }],
                 source: RouteSource::Ibgp {
@@ -1613,7 +1519,6 @@ mod tests {
                 name: "AS_SET as first segment to iBGP",
                 as_path: vec![AsPathSegment {
                     segment_type: AsPathSegmentType::AsSet,
-                    segment_len: 2,
                     asn_list: vec![65001, 65003],
                 }],
                 source: RouteSource::Ibgp {
@@ -1631,7 +1536,6 @@ mod tests {
                 name: "RS client always preserves MED",
                 as_path: vec![AsPathSegment {
                     segment_type: AsPathSegmentType::AsSequence,
-                    segment_len: 1,
                     asn_list: vec![65000],
                 }],
                 source: RouteSource::Ebgp {
@@ -1704,7 +1608,6 @@ mod tests {
             }
             as_path.push(AsPathSegment {
                 segment_type: AsPathSegmentType::AsSequence,
-                segment_len: 255,
                 asn_list,
             });
         }

@@ -39,14 +39,14 @@ async fn test_peer_down() {
             65001,
             "127.0.0.1:0",
             Ipv4Addr::new(1, 1, 1, 1),
-            hold_timer_secs as u64,
+            hold_timer_secs,
         ))
         .await,
         start_test_server(BgpConfig::new(
             65002,
             "127.0.0.2:0",
             Ipv4Addr::new(2, 2, 2, 2),
-            hold_timer_secs as u64,
+            hold_timer_secs,
         ))
         .await,
     ];
@@ -313,7 +313,7 @@ async fn test_peer_crash_and_recover() {
         65002,
         "127.0.0.2:0",
         Ipv4Addr::new(2, 2, 2, 2),
-        hold_timer_secs as u64,
+        hold_timer_secs,
     ))
     .await;
 
@@ -321,7 +321,7 @@ async fn test_peer_crash_and_recover() {
         65001,
         "127.0.0.1:0",
         Ipv4Addr::new(1, 1, 1, 1),
-        hold_timer_secs as u64,
+        hold_timer_secs,
     ))
     .await;
 
@@ -382,7 +382,7 @@ async fn test_peer_crash_and_recover() {
         65001,
         "127.0.0.1:0",
         Ipv4Addr::new(1, 1, 1, 1),
-        hold_timer_secs as u64,
+        hold_timer_secs,
     ))
     .await;
 
@@ -923,7 +923,7 @@ async fn test_ipv6_peering() {
         65001,
         "[::1]:0",
         Ipv4Addr::new(1, 1, 1, 1),
-        hold_timer_secs as u64,
+        hold_timer_secs,
     ))
     .await;
 
@@ -931,7 +931,7 @@ async fn test_ipv6_peering() {
         65002,
         "[::1]:0",
         Ipv4Addr::new(2, 2, 2, 2),
-        hold_timer_secs as u64,
+        hold_timer_secs,
     ))
     .await;
 
@@ -2476,4 +2476,61 @@ async fn test_no_common_afi_safi_sends_unsupported_capability() {
         &BgpError::OpenMessageError(OpenMessageError::UnsupportedCapability),
         "should send Unsupported Capability when no common AFI/SAFI"
     );
+}
+
+/// RFC 5492 Section 5: after a peer rejects our capabilities, we send a bare
+/// OPEN and must not use any capability, even one the peer advertises. With
+/// no 4-octet ASN capability on our side, AS_PATH goes out with 2-octet ASNs
+/// (RFC 6793 Section 4.2.2).
+#[tokio::test]
+async fn test_bare_open_ignores_peer_capabilities() {
+    let server = setup_server_with_passive_peer().await;
+
+    // Reject our capabilities: Unsupported Optional Parameter
+    let mut peer = FakePeer::connect(None, &server).await;
+    assert!(!peer.read_open().await.optional_params.is_empty());
+    peer.send_raw(&build_raw_notification(2, 4, &[], None))
+        .await;
+    drop(peer);
+    poll_peer_state(&server, BgpState::Idle).await;
+
+    // Next OPEN is bare; the peer still advertises 4-octet ASN
+    let mut peer = FakePeer::connect(None, &server).await;
+    assert!(peer.read_open().await.optional_params.is_empty());
+    let open = build_raw_open(
+        65002,
+        300,
+        u32::from(Ipv4Addr::new(2, 2, 2, 2)),
+        RawOpenOptions {
+            capabilities: Some(vec![
+                build_multiprotocol_capability_ipv4_unicast(),
+                build_capability_4byte_asn(65002),
+            ]),
+            ..Default::default()
+        },
+    );
+    peer.send_raw(&open).await;
+    peer.read_keepalive().await;
+    peer.send_keepalive().await;
+    poll_peer_state(&server, BgpState::Established).await;
+
+    announce_route(
+        &server,
+        RouteParams::Ip(Box::new(IpRouteParams {
+            prefix: "10.0.0.0/24".to_string(),
+            next_hop: "1.1.1.1".to_string(),
+            ..Default::default()
+        })),
+    )
+    .await;
+
+    // FakePeer decodes with 2-octet ASNs: a 4-octet AS_PATH fails to parse
+    let update = peer.read_update().await;
+    let asns: Vec<u32> = update
+        .as_path()
+        .unwrap()
+        .into_iter()
+        .flat_map(|segment| segment.asn_list)
+        .collect();
+    assert_eq!(asns, vec![65001]);
 }
