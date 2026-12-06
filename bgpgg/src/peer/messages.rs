@@ -19,9 +19,7 @@ use crate::bgp::msg_keepalive::KeepaliveMessage;
 use crate::bgp::msg_notification::{BgpError, NotificationMessage, OpenMessageError};
 use crate::bgp::msg_open::OpenMessage;
 use crate::bgp::msg_open_types::LlgrEntry;
-use crate::bgp::msg_open_types::{
-    AddPathCapability, AddPathMode, BgpCapabiltyCode, Capability, OptionalParam,
-};
+use crate::bgp::msg_open_types::{AddPathMode, BgpCapabiltyCode, Capability, OptionalParam};
 use crate::bgp::msg_route_refresh::RouteRefreshSubtype;
 use crate::bgp::msg_update_types::MAX_2BYTE_ASN;
 use crate::bgp::multiprotocol::{Afi, AfiSafi, Safi};
@@ -29,7 +27,6 @@ use crate::log::{debug, info, warn};
 use crate::metrics;
 use crate::server::ops::ServerOp;
 use conf::bgp::LlgrConfig;
-use std::collections::HashSet;
 use std::io;
 use std::net::Ipv4Addr;
 use telemetry::{metric, Unit};
@@ -51,12 +48,6 @@ fn llgr_to_entries(config: &LlgrConfig) -> Vec<LlgrEntry> {
             stale_time,
         })
         .collect()
-}
-
-/// Negotiate multiprotocol capabilities (intersection of local and peer)
-fn negotiate_multiprotocol(local: &[AfiSafi], peer: &HashSet<AfiSafi>) -> HashSet<AfiSafi> {
-    let local_set: HashSet<_> = local.iter().copied().collect();
-    local_set.intersection(peer).copied().collect()
 }
 
 /// AFI/SAFIs to advertise in our OPEN. Configured families if any are
@@ -282,6 +273,13 @@ impl Peer {
     ) -> Result<(), io::Error> {
         let peer_asn = params.peer_asn;
         let peer_capabilities = &params.peer_capabilities;
+        // RFC 5492: a capability is used only if both sides advertised it.
+        // What we advertised is our sent OPEN, which has none after a bare OPEN.
+        let local_capabilities = self
+            .sent_open
+            .as_ref()
+            .map(extract_capabilities)
+            .unwrap_or_default();
 
         self.validate_peer_bgp_id(params).await?;
 
@@ -318,16 +316,15 @@ impl Peer {
         });
 
         // Negotiate multiprotocol capabilities (intersection of local and peer)
-        let local_afi_safis = advertised_afi_safis(&self.config);
-        let negotiated_afi_safis =
-            negotiate_multiprotocol(&local_afi_safis, &peer_capabilities.multiprotocol);
+        let negotiated = PeerCapabilities::negotiate(&local_capabilities, peer_capabilities);
 
         // RFC 5492 Section 5: reject if peer advertised multiprotocol but
         // none overlap with ours. Skip the check when peer sent no multiprotocol
         // caps — base BGP-4 (RFC 4271) carries IPv4 Unicast without capabilities.
-        if negotiated_afi_safis.is_empty() && !peer_capabilities.multiprotocol.is_empty() {
+        if negotiated.multiprotocol.is_empty() && !peer_capabilities.multiprotocol.is_empty() {
             warn!(peer_ip = %self.addr, "no common AFI/SAFI with peer");
-            let data: Vec<u8> = local_afi_safis
+            let data: Vec<u8> = local_capabilities
+                .afi_safis()
                 .iter()
                 .flat_map(|afi_safi| Capability::new_multiprotocol(afi_safi).to_bytes())
                 .collect();
@@ -341,25 +338,7 @@ impl Peer {
                 "no common AFI/SAFI",
             ));
         }
-
-        // Negotiate Four-Octet ASN capability (RFC 6793)
-        // Both must advertise for it to be negotiated
-        let negotiated_four_octet_asn = peer_capabilities.four_octet_asn;
-
-        // Negotiate ADD-PATH capability (RFC 7911)
-        // Send is negotiated when local advertised send AND peer advertised receive
-        // Receive is negotiated when local advertised receive AND peer advertised send
-        let negotiated_add_path = self.negotiate_add_path(peer_capabilities);
-
-        self.capabilities = PeerCapabilities {
-            multiprotocol: negotiated_afi_safis,
-            route_refresh: peer_capabilities.route_refresh,
-            enhanced_route_refresh: peer_capabilities.enhanced_route_refresh,
-            four_octet_asn: negotiated_four_octet_asn,
-            graceful_restart: peer_capabilities.graceful_restart.clone(),
-            add_path: negotiated_add_path,
-            llgr: peer_capabilities.llgr.clone(),
-        };
+        self.capabilities = negotiated;
 
         // RFC 4724: Update FSM with GR status
         // GR is active if peer advertised it (received, not what we sent)
@@ -369,7 +348,7 @@ impl Peer {
         // RFC 6793 Section 4.2.1: Peering between NEW and OLD speakers is only
         // possible if the NEW speaker has a two-octet AS number
         let local_asn = self.local_config.asn;
-        if local_asn > MAX_2BYTE_ASN && negotiated_four_octet_asn.is_none() {
+        if local_asn > MAX_2BYTE_ASN && self.capabilities.four_octet_asn.is_none() {
             // We have a large ASN but peer doesn't support 4-byte ASNs
             // This violates RFC 6793 - the session cannot function correctly
             warn!(local_asn = local_asn,
@@ -404,15 +383,8 @@ impl Peer {
         // Send KEEPALIVE message
         self.send_keepalive().await?;
 
-        // RFC 4271 8.2.2: If negotiated hold time is non-zero, start timers.
-        // If zero, timers are not started (connection stays up without heartbeats).
-        if hold_time != 0 {
-            self.fsm.timers.reset_hold_timer();
-        } else {
-            // Hold time is zero - ensure timers are stopped
-            self.fsm.timers.stop_keepalive_timer();
-            self.fsm.timers.stop_hold_timer();
-        }
+        // RFC 4271 Section 8.2.2: restart the HoldTimer with the negotiated value
+        self.fsm.timers.reset_hold_timer();
 
         info!(peer_ip = %self.addr, hold_time = hold_time, "timers initialized");
 
@@ -435,10 +407,7 @@ impl Peer {
         conn.tx.write_all(&keepalive_msg.serialize()).await?;
         self.statistics.keepalive_sent += 1;
         debug!(peer_ip = %self.addr, "sent KEEPALIVE message");
-        // RFC 4271: Restart KeepaliveTimer unless negotiated HoldTime is zero
-        if self.fsm.timers.hold_time.as_secs() > 0 {
-            self.fsm.timers.start_keepalive_timer();
-        }
+        self.fsm.timers.start_keepalive_timer();
         Ok(())
     }
 
@@ -490,10 +459,7 @@ impl Peer {
             }
             BgpMessage::Update(_) => {
                 let delta = self.handle_message(message).await?;
-                // RFC 4271: Reset HoldTimer if negotiated HoldTime is non-zero
-                if self.fsm.timers.hold_time.as_secs() > 0 {
-                    self.fsm.timers.reset_hold_timer();
-                }
+                self.fsm.timers.reset_hold_timer();
 
                 // Accumulate into ordered event list; the established loop
                 // flushes periodically so multiple UPDATEs coalesce into
@@ -508,10 +474,7 @@ impl Peer {
             }
             BgpMessage::Keepalive(_) => {
                 let _ = self.handle_message(message).await;
-                // RFC 4271: Reset HoldTimer if negotiated HoldTime is non-zero
-                if self.fsm.timers.hold_time.as_secs() > 0 {
-                    self.fsm.timers.reset_hold_timer();
-                }
+                self.fsm.timers.reset_hold_timer();
                 Ok(())
             }
             BgpMessage::Open(_) => {
@@ -639,9 +602,9 @@ impl Peer {
             return;
         }
 
-        // Validate against negotiated multiprotocol capabilities
+        // Validate against negotiated AFI/SAFIs
         let requested = AfiSafi::new(afi, safi);
-        if !self.capabilities.multiprotocol.contains(&requested) {
+        if !self.capabilities.supports_afi_safi(&requested) {
             warn!(peer_ip = %self.addr,
                   afi = ?afi,
                   safi = ?safi,
@@ -699,38 +662,6 @@ impl Peer {
         }
     }
 
-    /// Negotiate ADD-PATH capability (RFC 7911)
-    /// Local send is negotiated when local config has send enabled AND peer advertised receive.
-    /// Local receive is negotiated when local config has receive enabled AND peer advertised send.
-    fn negotiate_add_path(&self, peer_caps: &PeerCapabilities) -> Option<AddPathCapability> {
-        let local_send = !matches!(self.config.add_path_send, AddPathSend::Disabled);
-        let local_receive = self.config.add_path_receive;
-
-        let peer_add_path = peer_caps.add_path.as_ref()?;
-
-        if !local_send && !local_receive {
-            return None;
-        }
-
-        let mut entries = Vec::new();
-        for (afi_safi, peer_mode) in &peer_add_path.entries {
-            let can_send = local_send && peer_mode.can_receive();
-            let can_recv = local_receive && peer_mode.can_send();
-
-            let mode = AddPathMode::from_flags(can_send, can_recv);
-
-            if let Some(mode) = mode {
-                entries.push((*afi_safi, mode));
-            }
-        }
-
-        if entries.is_empty() {
-            None
-        } else {
-            Some(AddPathCapability { entries })
-        }
-    }
-
     /// Send UPDATE message bytes and reset keepalive timer (RFC 4271 requirement)
     pub(super) async fn send_update(&mut self, update_bytes: Vec<u8>) -> Result<(), io::Error> {
         let conn = self
@@ -739,11 +670,8 @@ impl Peer {
             .ok_or_else(|| io::Error::new(io::ErrorKind::NotConnected, "no TCP connection"))?;
         conn.tx.write_all(&update_bytes).await?;
         self.statistics.update_sent += 1;
-        // RFC 4271: "Each time the local system sends a KEEPALIVE or UPDATE message,
-        // it restarts its KeepaliveTimer, unless the negotiated HoldTime value is zero"
-        if self.fsm.timers.hold_time.as_secs() > 0 {
-            self.fsm.timers.reset_keepalive_timer();
-        }
+        // RFC 4271 Section 4.4: sending an UPDATE restarts the KeepaliveTimer
+        self.fsm.timers.reset_keepalive_timer();
         Ok(())
     }
 }
@@ -775,7 +703,6 @@ mod tests {
                 origin: Origin::IGP,
                 as_path: vec![AsPathSegment {
                     segment_type: AsPathSegmentType::AsSequence,
-                    segment_len: 1,
                     asn_list: vec![65001],
                 }],
                 next_hop: NextHopAddr::Ipv4(Ipv4Addr::new(10, 0, 0, 1)),

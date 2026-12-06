@@ -45,6 +45,7 @@ use bgpgg::grpc::proto::{
     AddIpRouteRequest, AddRouteRequest, AsPathSegment, BgpState, ExtendedCommunity,
     ListRoutesRequest, Origin, SessionConfig, UnknownAttribute,
 };
+use bgpgg::net::IpNetwork;
 use conf::bgp::BgpConfig;
 use std::net::Ipv4Addr;
 
@@ -288,6 +289,41 @@ async fn test_ebgp_prepend_as_before_as_set() {
     .await;
 }
 
+/// RFC 4271 Section 5.1.2: a prepend that makes an AS_SEQUENCE longer than
+/// 255 ASNs, the most one segment can hold, is sent as two segments.
+#[tokio::test]
+async fn test_ebgp_prepend_overflows_segment() {
+    let [server1, server2] = &mut create_asn_chain([65001, 65002], None).await;
+
+    let path: Vec<u32> = (100_001..=100_255).collect();
+    announce_route(
+        server1,
+        RouteParams::Ip(Box::new(IpRouteParams {
+            prefix: "10.0.0.0/24".to_string(),
+            next_hop: "192.168.1.1".to_string(),
+            as_path: vec![as_sequence(path.clone())],
+            ..Default::default()
+        })),
+    )
+    .await;
+
+    // 65001 + 255 ASNs: 255 in the first segment, the last ASN in a second one
+    let mut asns = vec![65001];
+    asns.extend(&path);
+    let last = asns.split_off(255);
+    poll_rib(&[(
+        server2,
+        vec![expected_route(
+            "10.0.0.0/24",
+            PathParams {
+                as_path: vec![as_sequence(asns), as_sequence(last)],
+                ..PathParams::from_peer(server1)
+            },
+        )],
+    )])
+    .await;
+}
+
 #[tokio::test]
 async fn test_next_hop_locally_originated_to_ibgp() {
     // RFC 4271 Section 5.1.3: NEXT_HOP for locally-originated routes
@@ -391,6 +427,73 @@ async fn test_next_hop_rewrite_to_ebgp() {
             )],
         ),
     ])
+    .await;
+}
+
+#[tokio::test]
+async fn test_ebgp_filters_learned_cross_family_next_hop() {
+    // RFC 4271 Section 5.1.3, RFC 2545 Section 3: an IPv6 next hop learned over
+    // iBGP is unreachable for the eBGP peer, and the IPv4 session has no local
+    // IPv6 address to rewrite it to, so the route is not advertised.
+    //
+    // Topology: S1(AS65001) -> S2(AS65001) -> S3(AS65002), IPv4 sessions
+    //                          iBGP           eBGP
+    let servers = [
+        (65001, "127.0.0.1:0", Ipv4Addr::new(1, 1, 1, 1)),
+        (65001, "127.0.0.2:0", Ipv4Addr::new(2, 2, 2, 2)),
+        (65002, "127.0.0.3:0", Ipv4Addr::new(3, 3, 3, 3)),
+    ];
+    let mut started = Vec::new();
+    for (asn, addr, router_id) in servers {
+        started.push(start_test_server(BgpConfig::new(asn, addr, router_id, 90)).await);
+    }
+    let Ok(started) = <[TestServer; 3]>::try_from(started) else {
+        panic!("expected three servers");
+    };
+    let [server1, server2, server3] = chain_servers(
+        started,
+        PeerConfig {
+            afi_safis: vec![afi_safi_ipv4_unicast(), afi_safi_ipv6_unicast()],
+            ..PeerConfig::default()
+        },
+    )
+    .await;
+
+    for (prefix, next_hop) in [
+        ("2001:db8:e::/48", "2001:db8:ffff::99"),
+        ("10.0.0.0/24", "192.168.1.100"),
+    ] {
+        announce_route(
+            &server1,
+            RouteParams::Ip(Box::new(IpRouteParams {
+                prefix: prefix.to_string(),
+                next_hop: next_hop.to_string(),
+                ..Default::default()
+            })),
+        )
+        .await;
+    }
+
+    // S3 gets only the IPv4 route, and keeps it that way.
+    let expected = vec![expected_route(
+        "10.0.0.0/24",
+        PathParams::from_peer(&server2),
+    )];
+    poll_rib(&[(&server3, expected.clone())]).await;
+    poll_while(
+        || async {
+            let Ok(routes) = server3
+                .client
+                .list_routes(ListRoutesRequest::default())
+                .await
+            else {
+                return false;
+            };
+            routes_match(&routes, &expected, ExpectPathId::Present)
+        },
+        Duration::from_secs(2),
+        "learned IPv6 route with unreachable next hop reached the eBGP peer",
+    )
     .await;
 }
 
@@ -1913,4 +2016,74 @@ async fn test_large_community_set_over_255_bytes_readvertises() {
 
     // Session survived -- no reset from a misparsed UPDATE.
     assert!(verify_peers(server3, vec![server2.to_peer(BgpState::Established)]).await);
+}
+
+/// RFC 4271 Sections 9.2 and 9.1.3: a route too large to send is not
+/// advertised, and the version advertised before is withdrawn.
+#[tokio::test]
+async fn test_route_too_large_to_send_withdraws_previous() {
+    let server = setup_server_with_passive_peer().await;
+    let mut upstream = FakePeer::connect_and_handshake(
+        None,
+        &server,
+        65002,
+        Ipv4Addr::new(2, 2, 2, 2),
+        Some(vec![build_capability_4byte_asn(65002)]),
+    )
+    .await;
+    // FakePeer reads reject messages over 4096 octets
+    let mut downstream = connect_fake_peer(&server, "127.0.0.3", 65003).await;
+
+    // UPDATE for 10.0.0.0/24 with `count` large communities
+    let update = |count: u32| {
+        let mut large_communities = vec![
+            attr_flags::OPTIONAL | attr_flags::TRANSITIVE | attr_flags::EXTENDED_LENGTH,
+            attr_type_code::LARGE_COMMUNITIES,
+        ];
+        large_communities.extend_from_slice(&(count as u16 * 12).to_be_bytes());
+        for i in 0..count {
+            for value in [65002, i, i] {
+                large_communities.extend_from_slice(&value.to_be_bytes());
+            }
+        }
+        let attrs = [
+            attr_origin_igp(),
+            attr_as_path_4byte(vec![65002]),
+            attr_next_hop(Ipv4Addr::new(192, 168, 1, 1)),
+            large_communities,
+        ];
+        let attrs: Vec<&[u8]> = attrs.iter().map(Vec::as_slice).collect();
+        build_raw_update(&[], &attrs, &[24, 10, 0, 0], None)
+    };
+
+    // Measure on the wire how much rogg's copy grows (AS prepend). 30 large
+    // communities (360 octets) need extended length, like the large UPDATE.
+    let small = 30;
+    upstream.send_raw(&update(small)).await;
+    let sent = downstream.read_update_bytes().await.len();
+    let growth = sent - update(small).len();
+
+    // Most communities that fit from upstream; rogg's copy then doesn't fit
+    let max_count = (1..)
+        .take_while(|&count| update(count).len() <= 4096)
+        .last()
+        .unwrap();
+    assert!(update(max_count).len() + growth > 4096);
+
+    let prefix: IpNetwork = "10.0.0.0/24".parse().unwrap();
+    // (large communities, rogg announces the route)
+    for (count, announced) in [(max_count, false), (small, true)] {
+        upstream.send_raw(&update(count)).await;
+        let received = downstream.read_update().await;
+        if announced {
+            assert_eq!(received.nlri_prefixes(), vec![prefix]);
+        } else {
+            let withdrawn: Vec<IpNetwork> = received
+                .withdrawn_routes()
+                .iter()
+                .map(|nlri| nlri.prefix)
+                .collect();
+            assert_eq!(withdrawn, vec![prefix]);
+        }
+    }
 }

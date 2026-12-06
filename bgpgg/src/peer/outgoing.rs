@@ -19,7 +19,7 @@ use crate::bgp::community;
 use crate::bgp::ext_community::{
     from_rpki_state_community, is_rpki_state_community, is_transitive,
 };
-use crate::bgp::msg::{Message, MessageFormat, MAX_MESSAGE_SIZE};
+use crate::bgp::msg::{AddPathMask, Message, MessageFormat, MAX_MESSAGE_SIZE};
 use crate::bgp::msg_update::{AsPathSegment, AsPathSegmentType, UpdateMessage};
 use crate::bgp::msg_update_types::{
     NextHopAddr, PathAttribute, NO_ADVERTISE, NO_EXPORT, NO_EXPORT_SUBCONFED,
@@ -27,7 +27,6 @@ use crate::bgp::msg_update_types::{
 use crate::bgp::multiprotocol::{Afi, AfiSafi, Safi};
 use crate::log::{error, info, warn};
 use crate::net::IpNetwork;
-use crate::peer::BgpState;
 use crate::peer::PeerCapabilities;
 use crate::peer::PeerOp;
 use crate::policy::{AfiSafiPolicies, PolicyResult};
@@ -56,8 +55,8 @@ pub struct AnnouncementBatch {
 }
 
 impl AnnouncementBatch {
-    /// Build an UpdateMessage from this batch.
-    pub fn to_update(&self, format: MessageFormat) -> UpdateMessage {
+    /// Build UPDATEs from this batch, split to fit MAX_MESSAGE_SIZE.
+    pub fn to_updates(&self, format: MessageFormat) -> Vec<UpdateMessage> {
         match self.afi_safi.afi {
             Afi::Ipv4 | Afi::Ipv6 => {
                 let prefixes: Vec<IpNetwork> = self
@@ -68,7 +67,7 @@ impl AnnouncementBatch {
                         _ => None,
                     })
                     .collect();
-                UpdateMessage::new(&self.path, prefixes, format)
+                UpdateMessage::new_announces(&self.path, prefixes, format)
             }
             Afi::LinkState => {
                 let ls_nlri: Vec<LsNlri> = self
@@ -79,7 +78,7 @@ impl AnnouncementBatch {
                         _ => None,
                     })
                     .collect();
-                UpdateMessage::new_ls(&self.path, ls_nlri, self.afi_safi, format)
+                UpdateMessage::new_ls_announces(&self.path, ls_nlri, self.afi_safi, format)
             }
         }
     }
@@ -168,23 +167,6 @@ fn should_filter_by_community(communities: &[u32], local_asn: u32, peer_asn: u32
     is_ebgp && (communities.contains(&NO_EXPORT) || communities.contains(&NO_EXPORT_SUBCONFED))
 }
 
-/// Check if we should propagate routes to this peer
-pub fn should_propagate_to_peer(
-    peer_addr: IpAddr,
-    peer_state: BgpState,
-    originating_peer: Option<IpAddr>,
-) -> bool {
-    // Skip the peer that sent us the original update (if any)
-    if let Some(orig_peer) = originating_peer {
-        if peer_addr == orig_peer {
-            return false;
-        }
-    }
-
-    // Only send to established peers
-    peer_state == BgpState::Established
-}
-
 /// Build AS path for export to a peer
 /// RFC 4271 Section 5.1.2:
 /// - Local routes to eBGP: [local_asn]
@@ -207,7 +189,6 @@ pub fn build_export_as_path(path: &Path, ctx: &PeerExportContext) -> Vec<AsPathS
             // eBGP: AS_PATH = [local_asn]
             vec![AsPathSegment {
                 segment_type: AsPathSegmentType::AsSequence,
-                segment_len: 1,
                 asn_list: vec![ctx.local_asn],
             }]
         } else {
@@ -234,7 +215,6 @@ fn prepend_local_asn(as_path: &[AsPathSegment], local_asn: u32) -> Vec<AsPathSeg
             new_asn_list.extend_from_slice(&first.asn_list);
             new_segments.push(AsPathSegment {
                 segment_type: AsPathSegmentType::AsSequence,
-                segment_len: new_asn_list.len() as u8,
                 asn_list: new_asn_list,
             });
             new_segments.extend_from_slice(&as_path[1..]);
@@ -242,7 +222,6 @@ fn prepend_local_asn(as_path: &[AsPathSegment], local_asn: u32) -> Vec<AsPathSeg
             // First segment is AS_SET, create new AS_SEQUENCE segment
             new_segments.push(AsPathSegment {
                 segment_type: AsPathSegmentType::AsSequence,
-                segment_len: 1,
                 asn_list: vec![local_asn],
             });
             new_segments.extend_from_slice(as_path);
@@ -251,7 +230,6 @@ fn prepend_local_asn(as_path: &[AsPathSegment], local_asn: u32) -> Vec<AsPathSeg
         // Empty AS_PATH, create new AS_SEQUENCE
         new_segments.push(AsPathSegment {
             segment_type: AsPathSegmentType::AsSequence,
-            segment_len: 1,
             asn_list: vec![local_asn],
         });
     }
@@ -367,70 +345,53 @@ fn build_export_unknown_attrs(path: &Path, ctx: &PeerExportContext) -> Vec<PathA
     }
 }
 
-/// Send a serialized UPDATE to a peer with logging.
-fn send_update(ctx: &PeerExportContext, msg: UpdateMessage, count: usize, label: &str) {
-    let serialized = msg.serialize();
-    if let Err(e) = ctx.peer_tx.send(PeerOp::SendUpdate(serialized)) {
-        error!(peer_addr = %ctx.peer_addr, error = %e, "failed to send {label} to peer");
-    } else {
-        info!(count, peer_addr = %ctx.peer_addr, "propagated {label} to peer");
-    }
-}
-
-/// Send withdrawal messages to a peer, splitting IP, LS, and LS-VPN into separate UPDATEs.
+/// Send withdrawal messages to a peer: IP, LS, and LS-VPN in separate UPDATEs,
+/// each split to fit MAX_MESSAGE_SIZE.
 fn send_withdrawals(ctx: &PeerExportContext, withdrawn: Vec<Withdrawal>, format: MessageFormat) {
-    if withdrawn.is_empty() {
-        return;
-    }
-
+    let count = withdrawn.len();
     let (ip_withdrawn, ls_withdrawn, ls_vpn_withdrawn) = split_withdrawals(&withdrawn);
+    let ls = AfiSafi::new(Afi::LinkState, Safi::LinkState);
+    let ls_vpn = AfiSafi::new(Afi::LinkState, Safi::LinkStateVpn);
 
-    if !ip_withdrawn.is_empty() {
-        let count = ip_withdrawn.len();
-        send_update(
-            ctx,
-            UpdateMessage::new_withdraw(ip_withdrawn, format),
-            count,
-            "withdrawals",
-        );
+    let updates = UpdateMessage::new_withdraws(ip_withdrawn, format)
+        .into_iter()
+        .chain(UpdateMessage::new_ls_withdraws(ls_withdrawn, ls, format))
+        .chain(UpdateMessage::new_ls_withdraws(
+            ls_vpn_withdrawn,
+            ls_vpn,
+            format,
+        ));
+    let mut sent = 0;
+    for update in updates {
+        if let Err(e) = ctx.peer_tx.send(PeerOp::SendUpdate(update.serialize())) {
+            error!(peer_addr = %ctx.peer_addr, error = %e, "failed to send withdrawals to peer");
+            return;
+        }
+        sent += 1;
     }
-
-    let ls_afi_safi = AfiSafi::new(Afi::LinkState, Safi::LinkState);
-    let ls_vpn_afi_safi = AfiSafi::new(Afi::LinkState, Safi::LinkStateVpn);
-
-    if !ls_withdrawn.is_empty() {
-        let count = ls_withdrawn.len();
-        send_update(
-            ctx,
-            UpdateMessage::new_ls_withdraw(ls_withdrawn, ls_afi_safi, format),
-            count,
-            "LS withdrawals",
-        );
-    }
-
-    if !ls_vpn_withdrawn.is_empty() {
-        let count = ls_vpn_withdrawn.len();
-        send_update(
-            ctx,
-            UpdateMessage::new_ls_withdraw(ls_vpn_withdrawn, ls_vpn_afi_safi, format),
-            count,
-            "LS-VPN withdrawals",
-        );
+    if sent > 0 {
+        info!(count, updates = sent, peer_addr = %ctx.peer_addr, "propagated withdrawals to peer");
     }
 }
 
-/// Batching key: AFI/SAFI + path attributes + local_path_id.
+/// Batching key: AFI/SAFI + path attributes + the path ID sent on the wire.
 /// AFI/SAFI ensures different families never share a batch (RFC 4271 Section 6.3).
+/// The path ID is None unless ADD-PATH send is on for the family, so paths
+/// with the same attributes share UPDATEs (RFC 7911 Section 3).
 type BatchingKey = (AfiSafi, Arc<PathAttrs>, Option<u32>);
 
 /// Group announcements by path attributes to enable batching
 /// Returns a vector of batches, where each batch contains a path and all prefixes sharing those attributes
-pub(crate) fn batch_announcements(to_announce: &[RoutePath]) -> Vec<AnnouncementBatch> {
+pub(crate) fn batch_announcements(
+    to_announce: &[RoutePath],
+    add_path: &AddPathMask,
+) -> Vec<AnnouncementBatch> {
     let mut batches: HashMap<BatchingKey, AnnouncementBatch> = HashMap::new();
 
     for RoutePath { key, path } in to_announce {
         let afi_safi = key.afi_safi();
-        let batch_key = (afi_safi, Arc::clone(&path.attrs), path.local_path_id);
+        let path_id = path.path_id_for(add_path, &afi_safi);
+        let batch_key = (afi_safi, Arc::clone(&path.attrs), path_id);
         let batch = batches
             .entry(batch_key)
             .or_insert_with(|| AnnouncementBatch {
@@ -461,14 +422,14 @@ fn build_ebgp_next_hop(
     if address_families_match(path.next_hop(), local_next_hop) {
         // Same address family - rewrite to local interface
         Some(local_next_hop.into())
-    } else if !path.next_hop().is_unspecified() {
-        // Cross-family with explicit next hop - preserve it
+    } else if path.source().is_local() && !path.next_hop().is_unspecified() {
+        // Cross-family with explicit next hop on a local route - preserve it
         Some(*path.next_hop())
     } else {
-        // Cross-family without explicit next hop - can't advertise
+        // Learned or unset cross-family next hop is unreachable for the peer
         warn!(
             %prefix,
-            "filtering cross-family route without explicit next hop"
+            "filtering cross-family route without usable next hop"
         );
         None
     }
@@ -676,50 +637,62 @@ fn evaluate_export_policy(
     false
 }
 
-const CHUNK_SIZE: usize = 10_000;
-
-/// Export all routes to a peer, filtering through export policy.
-/// Returns the routes that were actually sent (post-policy).
-pub fn export_all_routes_to_peer(
-    routes: &[RoutePath],
-    ctx: &PeerExportContext,
-    format: MessageFormat,
-) -> Vec<RoutePath> {
-    let mut all_sent = Vec::new();
-    for chunk in routes.chunks(CHUNK_SIZE) {
-        let filtered = compute_routes_for_peer(chunk, ctx);
-        send_batched_announcements(ctx, &filtered, format);
-        all_sent.extend(filtered);
-    }
-    all_sent
+/// UPDATEs encoded from a peer's announcements.
+struct EncodedUpdates {
+    /// Serialized UPDATEs, ready to send.
+    updates: Vec<Vec<u8>>,
+    /// Routes not encoded because their path attributes are too large for
+    /// one UPDATE, as (route key, path ID or None without ADD-PATH).
+    unfit: HashSet<(RouteKey, Option<u32>)>,
 }
 
-/// Batch and send announcements to a peer.
-/// Batch announcements by shared path attributes and send to peer.
-/// Each batch becomes one UPDATE. Dispatches to new() or new_ls() based on route family.
-fn send_batched_announcements(
+/// Batch announcements by shared path attributes and encode them into UPDATEs
+/// of at most MAX_MESSAGE_SIZE. If a batch's attributes are too large for
+/// that, its routes are not advertised (RFC 4271 Section 9.2) and go in
+/// `unfit` instead.
+fn encode_announcements(
     ctx: &PeerExportContext,
-    to_send: &[RoutePath],
+    routes: &[RoutePath],
     format: MessageFormat,
-) {
-    let batches = batch_announcements(to_send);
-
-    for batch in batches {
-        let update_msg = batch.to_update(format);
-
-        let serialized = update_msg.serialize();
-        if serialized.len() > MAX_MESSAGE_SIZE as usize {
-            warn!(peer_addr = %ctx.peer_addr, count = batch.keys.len(),
-                  size = serialized.len(), max_size = MAX_MESSAGE_SIZE,
-                  "UPDATE exceeds maximum size, not advertising");
+) -> EncodedUpdates {
+    let mut encoded = EncodedUpdates {
+        updates: Vec::new(),
+        unfit: HashSet::new(),
+    };
+    for batch in batch_announcements(routes, &format.add_path) {
+        let updates: Vec<Vec<u8>> = batch
+            .to_updates(format)
+            .iter()
+            .map(UpdateMessage::serialize)
+            .collect();
+        if updates
+            .iter()
+            .any(|update| update.len() > MAX_MESSAGE_SIZE as usize)
+        {
+            error!(peer_addr = %ctx.peer_addr, count = batch.keys.len(),
+                   max_size = MAX_MESSAGE_SIZE,
+                   "path attributes exceed maximum UPDATE size, not advertising");
+            let path_id = batch.path.path_id_for(&format.add_path, &batch.afi_safi);
+            encoded
+                .unfit
+                .extend(batch.keys.into_iter().map(|key| (key, path_id)));
             continue;
         }
+        encoded.updates.extend(updates);
+    }
+    encoded
+}
 
-        if let Err(e) = ctx.peer_tx.send(PeerOp::SendUpdate(serialized)) {
+fn send_announcements(ctx: &PeerExportContext, updates: Vec<Vec<u8>>, count: usize) {
+    let sent = updates.len();
+    for update in updates {
+        if let Err(e) = ctx.peer_tx.send(PeerOp::SendUpdate(update)) {
             error!(peer_addr = %ctx.peer_addr, error = %e, "failed to send UPDATE to peer");
-        } else {
-            info!(count = batch.keys.len(), peer_addr = %ctx.peer_addr, "propagated routes to peer");
+            return;
         }
+    }
+    if sent > 0 {
+        info!(count, updates = sent, peer_addr = %ctx.peer_addr, "propagated routes to peer");
     }
 }
 
@@ -787,7 +760,9 @@ fn build_withdrawals_for_route(
 ///
 /// For each changed prefix, computes the desired export state and diffs against
 /// adj-rib-out. Withdrawals fall out naturally when a prefix has no exportable path
-/// (filtered, withdrawn, or absent) but exists in adj-rib-out.
+/// (filtered, withdrawn, absent, or too large to send) but exists in adj-rib-out.
+/// Announcements are encoded before the diff, so a route that doesn't fit in an
+/// UPDATE is handled like a policy reject (RFC 4271 Sections 9.1.3 and 9.2).
 ///
 /// Unified for both ADD-PATH and non-ADD-PATH peers. The only difference is:
 /// - Candidate selection: all paths (ADD-PATH) vs best path only
@@ -798,8 +773,9 @@ pub fn propagate_routes_to_peer(
     loc_rib: &LocRib,
     adj_rib_out: &mut AdjRibOut,
 ) {
+    let add_path = &ctx.send_format.add_path;
     for afi_safi in ctx.afi_safis() {
-        let send_add_path = ctx.send_format.add_path.contains(&afi_safi);
+        let send_add_path = add_path.contains(&afi_safi);
         // ADD-PATH peers need all changed paths to track per-path state.
         // RFC 7947: RS clients without ADD-PATH also need all changes to avoid path hiding.
         let route_keys = if send_add_path || ctx.rs_client {
@@ -808,15 +784,28 @@ pub fn propagate_routes_to_peer(
             &delta.best_changed
         };
 
-        let mut announcements: Vec<RoutePath> = Vec::new();
+        let selected: Vec<(&RouteKey, Vec<RoutePath>)> = route_keys
+            .iter()
+            .filter(|route_key| route_key.afi_safi() == afi_safi)
+            .map(|route_key| {
+                let export_paths = select_paths_for_export(route_key, send_add_path, loc_rib, ctx);
+                (route_key, export_paths)
+            })
+            .collect();
+        let announcements: Vec<RoutePath> = selected
+            .iter()
+            .flat_map(|(_, export_paths)| export_paths.iter().cloned())
+            .collect();
+        let encoded = encode_announcements(ctx, &announcements, ctx.send_format);
+
         let mut withdrawals: Vec<Withdrawal> = Vec::new();
-
-        for route_key in route_keys {
-            if route_key.afi_safi() != afi_safi {
-                continue;
+        for (route_key, mut export_paths) in selected {
+            if !encoded.unfit.is_empty() {
+                export_paths.retain(|route| {
+                    let path_id = route.path.path_id_for(add_path, &afi_safi);
+                    !encoded.unfit.contains(&(route.key.clone(), path_id))
+                });
             }
-
-            let export_paths = select_paths_for_export(route_key, send_add_path, loc_rib, ctx);
             let stale_paths = adj_rib_out.stale_paths(route_key, &export_paths);
 
             withdrawals.extend(build_withdrawals_for_route(
@@ -826,21 +815,19 @@ pub fn propagate_routes_to_peer(
                 send_add_path,
             ));
 
-            announcements.extend(export_paths);
-
             for path in &stale_paths {
                 if let Some(pid) = path.local_path_id {
                     adj_rib_out.remove_path(route_key, pid);
                 }
             }
+            for RoutePath { key, path } in export_paths {
+                adj_rib_out.insert(key, path);
+            }
         }
 
         send_withdrawals(ctx, withdrawals, ctx.send_format);
-        send_batched_announcements(ctx, &announcements, ctx.send_format);
-
-        for RoutePath { key, path } in announcements {
-            adj_rib_out.insert(key, path);
-        }
+        let count = announcements.len() - encoded.unfit.len();
+        send_announcements(ctx, encoded.updates, count);
     }
 }
 
@@ -848,7 +835,6 @@ pub fn propagate_routes_to_peer(
 mod tests {
     use super::super::PendingRoute;
     use super::*;
-    use crate::bgp::msg::AddPathMask;
     use crate::bgp::msg_update::{attr_flags, Origin, PathAttrFlag, PathAttrValue};
     use crate::bgp::multiprotocol::Safi;
     use crate::net::{IpNetwork, Ipv4Net};
@@ -894,7 +880,6 @@ mod tests {
     fn as_seq(asns: Vec<u32>) -> AsPathSegment {
         AsPathSegment {
             segment_type: AsPathSegmentType::AsSequence,
-            segment_len: asns.len() as u8,
             asn_list: asns,
         }
     }
@@ -966,37 +951,6 @@ mod tests {
     }
 
     #[test]
-    fn test_should_propagate_to_peer() {
-        // Should propagate to established peer when no originating peer
-        assert!(should_propagate_to_peer(
-            test_ip(2),
-            BgpState::Established,
-            None
-        ));
-
-        // Should propagate to established peer when different from originating peer
-        assert!(should_propagate_to_peer(
-            test_ip(2),
-            BgpState::Established,
-            Some(test_ip(1))
-        ));
-
-        // Should NOT propagate to same peer that sent the route
-        assert!(!should_propagate_to_peer(
-            test_ip(2),
-            BgpState::Established,
-            Some(test_ip(2))
-        ));
-
-        // Should NOT propagate to non-established peer
-        assert!(!should_propagate_to_peer(
-            test_ip(3),
-            BgpState::Connect,
-            Some(test_ip(1))
-        ));
-    }
-
-    #[test]
     fn test_build_export_as_path() {
         struct TestCase {
             name: &'static str,
@@ -1031,7 +985,6 @@ mod tests {
                 name: "learned route to eBGP: prepend local ASN",
                 path_as_path: vec![AsPathSegment {
                     segment_type: AsPathSegmentType::AsSequence,
-                    segment_len: 2,
                     asn_list: vec![65001, 65002],
                 }],
                 path_source: RouteSource::Ebgp {
@@ -1047,7 +1000,6 @@ mod tests {
                 name: "learned route to iBGP: preserve AS_PATH",
                 path_as_path: vec![AsPathSegment {
                     segment_type: AsPathSegmentType::AsSequence,
-                    segment_len: 1,
                     asn_list: vec![65003],
                 }],
                 path_source: RouteSource::Ibgp {
@@ -1064,7 +1016,6 @@ mod tests {
                 name: "RS client: preserve AS_PATH (no prepending)",
                 path_as_path: vec![AsPathSegment {
                     segment_type: AsPathSegmentType::AsSequence,
-                    segment_len: 2,
                     asn_list: vec![65001, 65002],
                 }],
                 path_source: RouteSource::Ebgp {
@@ -1117,71 +1068,49 @@ mod tests {
 
     #[test]
     fn test_batch_announcements() {
-        let path_a = Arc::new(make_path(
-            RouteSource::Local,
-            vec![AsPathSegment {
-                segment_type: AsPathSegmentType::AsSequence,
-                segment_len: 1,
-                asn_list: vec![65000],
-            }],
-            NextHopAddr::Ipv4(Ipv4Addr::new(192, 168, 1, 1)),
-        ));
-
-        let path_b = Arc::new(make_path(
-            RouteSource::Local,
-            vec![AsPathSegment {
-                segment_type: AsPathSegmentType::AsSequence,
-                segment_len: 1,
-                asn_list: vec![65000],
-            }],
-            NextHopAddr::Ipv4(Ipv4Addr::new(192, 168, 1, 2)),
-        ));
-
-        let p1 = IpNetwork::V4(Ipv4Net {
-            address: Ipv4Addr::new(10, 0, 1, 0),
-            prefix_length: 24,
-        });
-        let p2 = IpNetwork::V4(Ipv4Net {
-            address: Ipv4Addr::new(10, 0, 2, 0),
-            prefix_length: 24,
-        });
-        let p3 = IpNetwork::V4(Ipv4Net {
-            address: Ipv4Addr::new(10, 0, 3, 0),
-            prefix_length: 24,
-        });
+        let path = |next_hop: [u8; 4], local_path_id: u32| {
+            let mut path = make_path(
+                RouteSource::Local,
+                vec![AsPathSegment {
+                    segment_type: AsPathSegmentType::AsSequence,
+                    asn_list: vec![65000],
+                }],
+                NextHopAddr::Ipv4(Ipv4Addr::from(next_hop)),
+            );
+            path.local_path_id = Some(local_path_id);
+            path
+        };
+        let prefix = |octet: u8| {
+            RouteKey::Prefix(IpNetwork::V4(Ipv4Net {
+                address: Ipv4Addr::new(10, 0, octet, 0),
+                prefix_length: 24,
+            }))
+        };
+        // p1 and p3 have the same attributes but different local path IDs
         let announcements = vec![
-            RoutePath {
-                key: RouteKey::Prefix(p1),
-                path: Arc::clone(&path_a),
-            },
-            RoutePath {
-                key: RouteKey::Prefix(p2),
-                path: Arc::clone(&path_b),
-            },
-            RoutePath {
-                key: RouteKey::Prefix(p3),
-                path: Arc::clone(&path_a),
-            },
+            RoutePath::new(prefix(1), path([192, 168, 1, 1], 1)),
+            RoutePath::new(prefix(2), path([192, 168, 1, 2], 2)),
+            RoutePath::new(prefix(3), path([192, 168, 1, 1], 3)),
         ];
 
-        let mut actual = batch_announcements(&announcements);
-        actual.sort_by_key(|batch| batch.keys.len());
-
-        assert_eq!(
-            actual,
-            vec![
-                AnnouncementBatch {
-                    afi_safi: AfiSafi::new(Afi::Ipv4, Safi::Unicast),
-                    path: Arc::clone(&path_b),
-                    keys: vec![RouteKey::Prefix(p2)],
-                },
-                AnnouncementBatch {
-                    afi_safi: AfiSafi::new(Afi::Ipv4, Safi::Unicast),
-                    path: Arc::clone(&path_a),
-                    keys: vec![RouteKey::Prefix(p1), RouteKey::Prefix(p3)],
-                },
-            ]
-        );
+        // (ADD-PATH mask, expected prefix groups)
+        let cases = [
+            (
+                AddPathMask::NONE,
+                vec![vec![prefix(1), prefix(3)], vec![prefix(2)]],
+            ),
+            (
+                AddPathMask::ALL,
+                vec![vec![prefix(1)], vec![prefix(2)], vec![prefix(3)]],
+            ),
+        ];
+        for (add_path, expected) in cases {
+            let batches = batch_announcements(&announcements, &add_path);
+            let mut actual: Vec<Vec<RouteKey>> =
+                batches.into_iter().map(|batch| batch.keys).collect();
+            actual.sort_by_key(|keys| format!("{keys:?}"));
+            assert_eq!(actual, expected, "{add_path:?}");
+        }
     }
 
     #[test]
@@ -1195,12 +1124,10 @@ mod tests {
             vec![
                 AsPathSegment {
                     segment_type: AsPathSegmentType::AsSequence,
-                    segment_len: 2,
                     asn_list: vec![65001, 65002],
                 },
                 AsPathSegment {
                     segment_type: AsPathSegmentType::AsSet,
-                    segment_len: 3,
                     asn_list: vec![65003, 65004, 65005],
                 },
             ],
@@ -1228,12 +1155,10 @@ mod tests {
             vec![
                 AsPathSegment {
                     segment_type: AsPathSegmentType::AsSet,
-                    segment_len: 2,
                     asn_list: vec![65001, 65002],
                 },
                 AsPathSegment {
                     segment_type: AsPathSegmentType::AsSequence,
-                    segment_len: 1,
                     asn_list: vec![65003],
                 },
             ],
@@ -1263,12 +1188,10 @@ mod tests {
             vec![
                 AsPathSegment {
                     segment_type: AsPathSegmentType::AsSequence,
-                    segment_len: 2,
                     asn_list: vec![65001, 65002],
                 },
                 AsPathSegment {
                     segment_type: AsPathSegmentType::AsSet,
-                    segment_len: 3,
                     asn_list: vec![65003, 65004, 65005],
                 },
             ],
@@ -1299,7 +1222,7 @@ mod tests {
             peer_asn: u32,
             rs_client: bool,
             next_hop_self: bool,
-            expected: NextHopAddr,
+            expected: Option<NextHopAddr>,
         }
 
         let test_cases = vec![
@@ -1311,7 +1234,7 @@ mod tests {
                 peer_asn: 65000,
                 rs_client: false,
                 next_hop_self: false,
-                expected: NextHopAddr::Ipv4(router_id),
+                expected: Some(NextHopAddr::Ipv4(router_id)),
             },
             TestCase {
                 name: "iBGP: local route with explicit NH -> preserve",
@@ -1321,7 +1244,7 @@ mod tests {
                 peer_asn: 65000,
                 rs_client: false,
                 next_hop_self: false,
-                expected: NextHopAddr::Ipv4(Ipv4Addr::new(192, 168, 1, 1)),
+                expected: Some(NextHopAddr::Ipv4(Ipv4Addr::new(192, 168, 1, 1))),
             },
             TestCase {
                 name: "iBGP: learned route -> preserve NH",
@@ -1335,7 +1258,7 @@ mod tests {
                 peer_asn: 65000,
                 rs_client: false,
                 next_hop_self: false,
-                expected: NextHopAddr::Ipv4(Ipv4Addr::new(192, 168, 2, 1)),
+                expected: Some(NextHopAddr::Ipv4(Ipv4Addr::new(192, 168, 2, 1))),
             },
             TestCase {
                 name: "eBGP: local route with unspecified NH -> set to local",
@@ -1345,7 +1268,7 @@ mod tests {
                 peer_asn: 65001,
                 rs_client: false,
                 next_hop_self: false,
-                expected: NextHopAddr::Ipv4(router_id),
+                expected: Some(NextHopAddr::Ipv4(router_id)),
             },
             TestCase {
                 name: "eBGP: local route with explicit NH -> rewrite to local",
@@ -1355,7 +1278,7 @@ mod tests {
                 peer_asn: 65001,
                 rs_client: false,
                 next_hop_self: false,
-                expected: NextHopAddr::Ipv4(router_id),
+                expected: Some(NextHopAddr::Ipv4(router_id)),
             },
             TestCase {
                 name: "eBGP: learned route -> rewrite to local",
@@ -1368,7 +1291,7 @@ mod tests {
                 peer_asn: 65001,
                 rs_client: false,
                 next_hop_self: false,
-                expected: NextHopAddr::Ipv4(router_id),
+                expected: Some(NextHopAddr::Ipv4(router_id)),
             },
             TestCase {
                 name: "RS client: preserve original NH",
@@ -1381,7 +1304,7 @@ mod tests {
                 peer_asn: 65001,
                 rs_client: true,
                 next_hop_self: false,
-                expected: NextHopAddr::Ipv4(Ipv4Addr::new(192, 168, 3, 1)),
+                expected: Some(NextHopAddr::Ipv4(Ipv4Addr::new(192, 168, 3, 1))),
             },
             TestCase {
                 name: "iBGP + next_hop_self: learned route -> rewrite to local",
@@ -1394,7 +1317,7 @@ mod tests {
                 peer_asn: 65000,
                 rs_client: false,
                 next_hop_self: true,
-                expected: NextHopAddr::Ipv4(router_id),
+                expected: Some(NextHopAddr::Ipv4(router_id)),
             },
             TestCase {
                 name: "iBGP + next_hop_self: local route with unspecified NH -> set to local",
@@ -1404,7 +1327,31 @@ mod tests {
                 peer_asn: 65000,
                 rs_client: false,
                 next_hop_self: true,
-                expected: NextHopAddr::Ipv4(router_id),
+                expected: Some(NextHopAddr::Ipv4(router_id)),
+            },
+            TestCase {
+                name: "eBGP: learned IPv6 NH on IPv4 session -> filter",
+                path_next_hop: NextHopAddr::Ipv6("2001:db8:ffff::99".parse().unwrap()),
+                path_source: RouteSource::Ibgp {
+                    peer_ip: test_ip(1),
+                    bgp_id: test_bgp_id(1),
+                    rr_client: false,
+                },
+                local_asn: 65000,
+                peer_asn: 65001,
+                rs_client: false,
+                next_hop_self: false,
+                expected: None,
+            },
+            TestCase {
+                name: "eBGP: local IPv6 explicit NH on IPv4 session -> preserve",
+                path_next_hop: NextHopAddr::Ipv6("2001:db8:ffff::99".parse().unwrap()),
+                path_source: RouteSource::Local,
+                local_asn: 65000,
+                peer_asn: 65001,
+                rs_client: false,
+                next_hop_self: false,
+                expected: Some(NextHopAddr::Ipv6("2001:db8:ffff::99".parse().unwrap())),
             },
         ];
 
@@ -1421,12 +1368,9 @@ mod tests {
             let result = build_export_next_hop(&path, &ctx, &prefix);
 
             assert_eq!(
-                result,
-                Some(test_case.expected),
+                result, test_case.expected,
                 "Test case '{}' failed: expected {:?}, got {:?}",
-                test_case.name,
-                Some(test_case.expected),
-                result
+                test_case.name, test_case.expected, result
             );
         }
     }
@@ -1512,7 +1456,6 @@ mod tests {
                 name: "local route with non-empty AS_PATH to eBGP",
                 as_path: vec![AsPathSegment {
                     segment_type: AsPathSegmentType::AsSequence,
-                    segment_len: 1,
                     asn_list: vec![65099], // Different from local_asn
                 }],
                 source: RouteSource::Local,
@@ -1526,7 +1469,6 @@ mod tests {
                 name: "route from our AS to iBGP",
                 as_path: vec![AsPathSegment {
                     segment_type: AsPathSegmentType::AsSequence,
-                    segment_len: 1,
                     asn_list: vec![65001],
                 }],
                 source: RouteSource::Ibgp {
@@ -1543,7 +1485,6 @@ mod tests {
                 name: "route from our AS to eBGP",
                 as_path: vec![AsPathSegment {
                     segment_type: AsPathSegmentType::AsSequence,
-                    segment_len: 1,
                     asn_list: vec![65001],
                 }],
                 source: RouteSource::Ibgp {
@@ -1561,7 +1502,6 @@ mod tests {
                 name: "route from external AS to iBGP",
                 as_path: vec![AsPathSegment {
                     segment_type: AsPathSegmentType::AsSequence,
-                    segment_len: 1,
                     asn_list: vec![65000],
                 }],
                 source: RouteSource::Ibgp {
@@ -1578,7 +1518,6 @@ mod tests {
                 name: "route from external AS to eBGP (must strip MED)",
                 as_path: vec![AsPathSegment {
                     segment_type: AsPathSegmentType::AsSequence,
-                    segment_len: 1,
                     asn_list: vec![65000],
                 }],
                 source: RouteSource::Ibgp {
@@ -1596,7 +1535,6 @@ mod tests {
                 name: "AS_SET as first segment to eBGP (must strip MED)",
                 as_path: vec![AsPathSegment {
                     segment_type: AsPathSegmentType::AsSet,
-                    segment_len: 2,
                     asn_list: vec![65001, 65003],
                 }],
                 source: RouteSource::Ibgp {
@@ -1613,7 +1551,6 @@ mod tests {
                 name: "AS_SET as first segment to iBGP",
                 as_path: vec![AsPathSegment {
                     segment_type: AsPathSegmentType::AsSet,
-                    segment_len: 2,
                     asn_list: vec![65001, 65003],
                 }],
                 source: RouteSource::Ibgp {
@@ -1631,7 +1568,6 @@ mod tests {
                 name: "RS client always preserves MED",
                 as_path: vec![AsPathSegment {
                     segment_type: AsPathSegmentType::AsSequence,
-                    segment_len: 1,
                     asn_list: vec![65000],
                 }],
                 source: RouteSource::Ebgp {
@@ -1687,9 +1623,9 @@ mod tests {
     }
 
     #[test]
-    fn test_send_announcements_oversized_message() {
-        // RFC 4271 Section 9.2: Messages exceeding MAX_MESSAGE_SIZE must not be sent
-        let (tx, mut rx) = mpsc::unbounded_channel();
+    fn test_encode_announcements_too_large() {
+        // RFC 4271 Section 9.2: a route that doesn't fit is not advertised
+        let (tx, _rx) = mpsc::unbounded_channel();
         let peer_addr = test_ip(1);
         let policy =
             Arc::new(Policy::new("test".to_string()).with(Statement::new().then(Action::Accept)));
@@ -1704,7 +1640,6 @@ mod tests {
             }
             as_path.push(AsPathSegment {
                 segment_type: AsPathSegmentType::AsSequence,
-                segment_len: 255,
                 asn_list,
             });
         }
@@ -1761,21 +1696,12 @@ mod tests {
             send_rpki_community: false,
         };
         let filtered = compute_routes_for_peer(&routes, &ctx);
-        send_batched_announcements(
-            &ctx,
-            &filtered,
-            MessageFormat {
-                use_4byte_asn: false,
-                add_path: AddPathMask::NONE,
-                is_ebgp: false,
-                enhanced_rr: false,
-            },
-        );
+        let encoded = encode_announcements(&ctx, &filtered, ctx.send_format);
 
-        // Verify no message was sent
-        assert!(
-            rx.try_recv().is_err(),
-            "Oversized UPDATE should not be sent"
+        assert!(encoded.updates.is_empty());
+        assert_eq!(
+            encoded.unfit,
+            HashSet::from([(RouteKey::Prefix(prefix), None)])
         );
     }
 
