@@ -227,6 +227,9 @@ Peer task --ServerOp--> Server --Arc<BmpOp> (broadcast)--> BMP task per collecto
 - When a collector is added on a running daemon, it gets PeerUp for each
   established peer, then each peer's Adj-RIB-In as Route Monitoring
   (`server/ops_mgmt.rs`).
+- Route Monitoring is pre-policy Adj-RIB-In: live updates report the routes as
+  the peer sent them (before AS-loop and other treat-as-withdraw checks), the
+  same as that dump.
 
 Config:
 

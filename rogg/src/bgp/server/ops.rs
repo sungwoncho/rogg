@@ -862,6 +862,11 @@ impl BgpServer {
             }
         });
 
+        // BMP Route Monitoring is pre-policy Adj-RIB-In (RFC 7854 Section 5): report
+        // what the peer sent and adj-rib-in holds, like the table dump does, not
+        // what survives validation below.
+        let bmp_routes = routes.clone();
+
         // AFI/SAFI validation (RFC 4760 Section 7)
         if !announced.is_empty() && !validate_afi_safi(peer, &announced, &negotiated_afi_safis) {
             return;
@@ -895,12 +900,18 @@ impl BgpServer {
             warn!(%peer_ip, %family, "discarding new prefixes over the limit");
         }
 
-        self.apply_peer_routes(peer_ip, &routes).await;
+        self.apply_peer_routes(peer_ip, &routes, &bmp_routes).await;
     }
 
     /// Apply import policy to a peer's validated routes (in arrival order),
-    /// update loc-rib, propagate the changes and send BMP route monitoring.
-    async fn apply_peer_routes(&mut self, peer_ip: IpAddr, routes: &[PendingRoute]) {
+    /// update loc-rib, propagate the changes and send BMP route monitoring for
+    /// `bmp_routes` (the routes as received).
+    async fn apply_peer_routes(
+        &mut self,
+        peer_ip: IpAddr,
+        routes: &[PendingRoute],
+        bmp_routes: &[PendingRoute],
+    ) {
         let Some(peer) = self.peers.get(&peer_ip) else {
             return;
         };
@@ -922,9 +933,8 @@ impl BgpServer {
 
         self.propagate_routes(delta).await;
 
-        // BMP route monitoring (uses validated routes, not pre-validation snapshot)
         if let (Some(asn), Some(bgp_id)) = (bmp_peer_asn, bmp_peer_bgp_id) {
-            let (bmp_announced, bmp_withdrawn) = PendingRoute::split(routes);
+            let (bmp_announced, bmp_withdrawn) = PendingRoute::split(bmp_routes);
             self.send_bmp_route_monitoring(peer_ip, asn, bgp_id, &bmp_withdrawn, &bmp_announced);
         }
     }
