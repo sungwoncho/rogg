@@ -492,6 +492,68 @@ async fn test_rpki_vrp_update_reevaluation() {
     .await;
 }
 
+/// VRP re-evaluation repeats the UPDATE-time checks: a looped path stays
+/// rejected and GRACEFUL_SHUTDOWN keeps LOCAL_PREF 0.
+#[tokio::test]
+async fn test_rpki_vrp_update_keeps_update_checks() {
+    let mut cache = FakeTcpCache::listen().await;
+    let (server1, server2) = setup_rpki_peer(
+        vec![RpkiCacheConfig {
+            address: cache.address(),
+            ..Default::default()
+        }],
+        65002,
+    )
+    .await;
+
+    cache.accept().await;
+    cache.read_reset_query().await;
+    cache.send_vrps(&[]).await;
+
+    // server2 prepends 65002, so 65001 in the path is a loop for server1.
+    announce_route(
+        &server2,
+        RouteParams::Ip(Box::new(IpRouteParams {
+            prefix: "10.0.0.0/24".to_string(),
+            next_hop: server2.address.to_string(),
+            as_path: vec![as_sequence(vec![65001])],
+            ..Default::default()
+        })),
+    )
+    .await;
+    announce_route(
+        &server2,
+        RouteParams::Ip(Box::new(IpRouteParams {
+            prefix: "10.1.0.0/24".to_string(),
+            next_hop: server2.address.to_string(),
+            communities: vec![0xFFFF_0000],
+            ..Default::default()
+        })),
+    )
+    .await;
+
+    let drained = |state| {
+        expected_route(
+            "10.1.0.0/24",
+            PathParams {
+                rpki_validation: state as i32,
+                local_pref: Some(0),
+                communities: vec![0xFFFF_0000],
+                ..PathParams::from_peer(&server2)
+            },
+        )
+    };
+    poll_rib(&[(&server1, vec![drained(RpkiValidation::RpkiNotFound)])]).await;
+
+    let vrp = vrp4(10, 0, 0, 0, 8, 24, 65002);
+    cache.send_notify().await;
+    cache.read_serial_query().await;
+    cache.send_vrps(std::slice::from_ref(&vrp)).await;
+
+    // The looped 10.0.0.0/24 must not appear; 10.1.0.0/24 keeps LOCAL_PREF 0.
+    poll_rib(&[(&server1, vec![drained(RpkiValidation::RpkiValid)])]).await;
+}
+
 /// Multi-cache merge.
 /// Two FakeCaches at same preference, each provides different VRPs.
 /// Verify both VRP sets merged for validation.
