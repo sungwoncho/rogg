@@ -362,6 +362,28 @@ pub struct BmpPeerIdentity {
     pub use_4byte_asn: bool,
 }
 
+/// Lets the daemon binary ask a running server to say goodbye to its peers.
+#[derive(Clone)]
+pub struct ShutdownHandle {
+    mgmt_tx: mpsc::Sender<MgmtOp>,
+}
+
+impl ShutdownHandle {
+    /// Send Cease / Administrative Shutdown to every peer and wait for the
+    /// NOTIFICATIONs to be written (bounded).
+    pub async fn cease_peers(&self) {
+        let (response, done) = oneshot::channel();
+        if self
+            .mgmt_tx
+            .send(MgmtOp::Shutdown { response })
+            .await
+            .is_ok()
+        {
+            let _ = done.await;
+        }
+    }
+}
+
 /// Peer configuration and state stored in server's HashMap.
 /// The peer IP is the HashMap key.
 ///
@@ -653,6 +675,12 @@ impl BgpServer {
                     error!(peer = %addr, error = %e, "failed to set TCP MD5 on listener");
                 }
             }
+        }
+    }
+
+    pub fn shutdown_handle(&self) -> ShutdownHandle {
+        ShutdownHandle {
+            mgmt_tx: self.mgmt_tx.clone(),
         }
     }
 
@@ -1037,7 +1065,7 @@ impl BgpServer {
                 }
             };
             let delta = self.loc_rib.remove_local_route(&RouteKey::Prefix(prefix));
-            self.propagate_routes(delta, None).await;
+            self.propagate_routes(delta).await;
             info!(prefix = %entry.prefix, "withdrew configured originate");
         }
 
@@ -1062,7 +1090,7 @@ impl BgpServer {
                 .add_local_route(RouteKey::Prefix(prefix), originate_path_attrs(next_hop))
             {
                 Ok(delta) => {
-                    self.propagate_routes(delta, None).await;
+                    self.propagate_routes(delta).await;
                     info!(prefix = %entry.prefix, nexthop = %entry.nexthop,
                           "originated configured route");
                 }
@@ -1099,7 +1127,7 @@ impl BgpServer {
         let local_config = LocalConfig {
             asn: self.config.asn,
             bgp_id: Ipv4Addr::from(self.local_bgp_id.to_be_bytes()),
-            hold_time: self.config.hold_time_secs as u16,
+            hold_time: self.config.hold_time_secs,
             addr: bind_addr,
             cluster_id: self.config.cluster_id(),
             llgr,
@@ -1192,7 +1220,7 @@ impl BgpServer {
         self.peers.remove(&peer_ip);
 
         let delta = self.loc_rib.remove_routes_from_peer(peer_ip);
-        self.propagate_routes(delta, None).await;
+        self.propagate_routes(delta).await;
 
         info!(%peer_ip, "peer removed");
     }

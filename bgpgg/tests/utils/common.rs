@@ -30,8 +30,8 @@ pub fn init_test_logging() {
 use std::collections::{HashMap, HashSet};
 
 use bgpgg::bgp::msg::{
-    read_bgp_message, AddPathMask, BgpMessage, Message, MessageFormat, MessageType, BGP_MARKER,
-    PRE_OPEN_FORMAT,
+    read_bgp_message, read_bgp_message_bytes, AddPathMask, BgpMessage, Message, MessageFormat,
+    MessageType, BGP_MARKER, PRE_OPEN_FORMAT,
 };
 use bgpgg::bgp::msg_keepalive::KeepaliveMessage;
 use bgpgg::bgp::msg_notification::NotificationMessage;
@@ -52,7 +52,7 @@ use bgpgg::grpc::proto_community::{internal_to_proto_large_community, u64_to_pro
 use bgpgg::grpc::{BgpClient, BgpGrpcService};
 #[cfg(any(target_os = "linux", target_os = "freebsd"))]
 use bgpgg::net::apply_gtsm;
-use bgpgg::server::BgpServer;
+use bgpgg::server::{BgpServer, ShutdownHandle};
 use conf::bgp::BgpConfig;
 use conf::testutil::TempDir;
 use std::fs;
@@ -96,6 +96,8 @@ pub struct TestServer {
     pub asn: u32,
     pub address: std::net::IpAddr, // IP address the server is bound to (no port)
     pub config: BgpConfig,
+    /// Asks the server to send Cease to its peers, as on SIGTERM.
+    pub shutdown: ShutdownHandle,
     /// Captures every metric this server emits.
     pub metrics: CaptureSink,
     runtime: Option<tokio::runtime::Runtime>,
@@ -618,6 +620,7 @@ pub async fn start_test_server(mut config: BgpConfig) -> TestServer {
     // pre-write input. They diverge whenever the grammar can't round-trip
     // a field; tests should see what the daemon sees.
     let loaded_config = server.config.clone();
+    let shutdown = server.shutdown_handle();
     let grpc_service = BgpGrpcService::new(server.mgmt_tx.clone());
 
     // Each server gets its own runtime to simulate a separate process. Worker
@@ -689,6 +692,7 @@ pub async fn start_test_server(mut config: BgpConfig) -> TestServer {
         asn,
         address: bind_ip,
         config: loaded_config,
+        shutdown,
         metrics,
         runtime: Some(runtime),
         config_dir,
@@ -781,7 +785,7 @@ pub async fn peer_servers_with_config(
 /// Returns (server1, server2) TestServer instances for each server.
 /// Both servers will be in Established state when this function returns.
 pub async fn setup_two_peered_servers(config: PeerConfig) -> (TestServer, TestServer) {
-    let hold = config.hold_timer_secs.unwrap_or(90) as u64;
+    let hold = config.hold_timer_secs.unwrap_or(90);
     let [server1, server2] = chain_servers(
         [
             start_test_server(BgpConfig::new(
@@ -822,7 +826,7 @@ pub async fn setup_two_peered_servers(config: PeerConfig) -> (TestServer, TestSe
 pub async fn setup_three_meshed_servers(
     config: PeerConfig,
 ) -> (TestServer, TestServer, TestServer) {
-    let hold = config.hold_timer_secs.unwrap_or(90) as u64;
+    let hold = config.hold_timer_secs.unwrap_or(90);
     let [server1, server2, server3] = mesh_servers(
         [
             start_test_server(BgpConfig::new(
@@ -873,7 +877,7 @@ pub async fn setup_three_meshed_servers(
 pub async fn setup_four_meshed_servers(
     config: PeerConfig,
 ) -> (TestServer, TestServer, TestServer, TestServer) {
-    let hold = config.hold_timer_secs.unwrap_or(90) as u64;
+    let hold = config.hold_timer_secs.unwrap_or(90);
     let [server1, server2, server3, server4] = mesh_servers(
         [
             start_test_server(BgpConfig::new(
@@ -929,7 +933,7 @@ pub async fn setup_hub_spoke_servers<const N: usize>(
     spoke_asns: [u32; N],
     config: PeerConfig,
 ) -> (TestServer, [TestServer; N]) {
-    let hold = config.hold_timer_secs.unwrap_or(90) as u64;
+    let hold = config.hold_timer_secs.unwrap_or(90);
     let hub = start_test_server(BgpConfig::new(
         hub_asn,
         "127.0.0.1:0",
@@ -1527,7 +1531,7 @@ pub async fn chain_servers<const N: usize>(
 /// ```
 pub async fn create_asn_chain<const N: usize>(
     asns: [u32; N],
-    hold_timer: Option<u64>,
+    hold_timer: Option<u16>,
 ) -> [TestServer; N] {
     let hold = hold_timer.unwrap_or(90);
     let mut servers = Vec::new();
@@ -2468,6 +2472,24 @@ impl FakePeer {
         }
     }
 
+    /// Read the raw bytes of an UPDATE message (skips any KEEPALIVEs) with 5s timeout
+    pub async fn read_update_bytes(&mut self) -> Vec<u8> {
+        let result = timeout(Duration::from_secs(5), async {
+            loop {
+                let bytes = read_bgp_message_bytes(self.stream.as_mut().unwrap())
+                    .await
+                    .expect("Failed to read UPDATE");
+                match bytes[18] {
+                    msg_type if msg_type == MessageType::Update.as_u8() => return bytes,
+                    msg_type if msg_type == MessageType::Keepalive.as_u8() => continue,
+                    msg_type => panic!("Expected UPDATE, got message type {msg_type}"),
+                }
+            }
+        })
+        .await;
+        result.expect("Timeout waiting for UPDATE message")
+    }
+
     /// Read the next non-KEEPALIVE BGP message from the stream.
     pub async fn read_message(&mut self) -> BgpMessage {
         let format = self.message_format();
@@ -3215,6 +3237,35 @@ pub async fn apply_export_accept_all(server: &TestServer, peer_addr: &str) {
         )
         .await;
     apply_policy_to_common_families(server, peer_addr, "export", "permit-all").await;
+}
+
+/// Add a FakePeer at `address` to `hub` (IPv4 and IPv6 unicast, 4-octet ASN,
+/// export accept-all) and complete the handshake.
+pub async fn connect_fake_peer(hub: &TestServer, address: &str, asn: u32) -> FakePeer {
+    let mut fake = FakePeer::new(&format!("{address}:0"), asn).await;
+    hub.client
+        .add_peer(
+            address.to_string(),
+            Some(SessionConfig {
+                port: Some(fake.port() as u32),
+                afi_safis: vec![afi_safi_ipv4_unicast(), afi_safi_ipv6_unicast()],
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap();
+    apply_export_accept_all(hub, address).await;
+    fake.accept_and_handshake(
+        asn,
+        address.parse().unwrap(),
+        Some(vec![
+            build_multiprotocol_capability_ipv4_unicast(),
+            build_multiprotocol_capability_ipv6_unicast(),
+            build_capability_4byte_asn(asn),
+        ]),
+    )
+    .await;
+    fake
 }
 
 /// Apply accept-all import and export on a server for a specific peer address.

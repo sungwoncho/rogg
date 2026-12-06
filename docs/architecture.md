@@ -67,7 +67,9 @@ Server                              Peer task
 
 The peer task batches received routes (`pending_routes`) and sends them to
 the server in one `PeerUpdate`. One batch can hold routes from several
-UPDATE messages.
+UPDATE messages, so `handle_peer_update` validates each attribute set
+(`Arc<PathAttrs>`, one per UPDATE) separately (`withdraw_invalid_routes`),
+not the batch as a whole.
 
 ## FSM
 
@@ -141,7 +143,8 @@ Resolution:
   when paths change.
 - `propagate_routes` (`server/propagate.rs`) takes a `RouteDelta`. Peers
   without ADD-PATH get best-path changes only. ADD-PATH peers get every
-  changed path.
+  changed path. This includes the peer that caused the change; split horizon
+  is applied per path on export.
 - ADD-PATH is negotiated in OPEN (capability 69). When it is on, each NLRI
   has a 4-byte path ID (`AddPathMask`).
 - Config: `add-path-send all` in a peer's `family` block. `add-path-receive`

@@ -17,9 +17,10 @@ use super::{
     AdminState, BgpServer, BmpOp, BmpPeerStats, GetPeerResponse, GetPeersResponse, PeerInfo,
     PolicyDirection, ResetType,
 };
+use crate::bgp::msg_notification::CeaseSubcode;
 use crate::bgp::msg_route_refresh::RouteRefreshSubtype;
 use crate::bgp::multiprotocol::{Afi, AfiSafi, Safi};
-use crate::log::info;
+use crate::log::{info, warn};
 use crate::net::IpNetwork;
 use crate::peer::PeerOp;
 use crate::policy::sets::{
@@ -39,7 +40,11 @@ use regex::Regex;
 use std::net::{IpAddr, SocketAddr};
 use std::str::FromStr;
 use std::sync::Arc;
+use std::time::Duration;
 use tokio::sync::{mpsc, oneshot};
+use tokio::time::{timeout_at, Instant};
+
+const SHUTDOWN_WAIT: Duration = Duration::from_secs(2);
 
 use crate::grpc::proto::RibType;
 use crate::rpki::manager::{RpkiCacheState, RpkiOp};
@@ -75,6 +80,11 @@ pub enum MgmtOp {
     EnablePeer {
         addr: String,
         response: oneshot::Sender<Result<(), String>>,
+    },
+    /// Send Cease / Administrative Shutdown to every peer and wait for the
+    /// peer tasks to exit. Used on daemon termination.
+    Shutdown {
+        response: oneshot::Sender<()>,
     },
     ResetPeer {
         addr: String,
@@ -243,10 +253,14 @@ impl BgpServer {
                 self.handle_remove_peer(addr, response, bind_addr).await;
             }
             MgmtOp::DisablePeer { addr, response } => {
-                self.handle_disable_peer(addr, response);
+                self.handle_disable_peer(addr, response).await;
             }
             MgmtOp::EnablePeer { addr, response } => {
                 self.handle_enable_peer(addr, response);
+            }
+            MgmtOp::Shutdown { response } => {
+                self.handle_shutdown().await;
+                let _ = response.send(());
             }
             MgmtOp::ResetPeer {
                 addr,
@@ -567,7 +581,11 @@ impl BgpServer {
         let _ = response.send(Ok(()));
     }
 
-    fn handle_disable_peer(&mut self, addr: String, response: oneshot::Sender<Result<(), String>>) {
+    async fn handle_disable_peer(
+        &mut self,
+        addr: String,
+        response: oneshot::Sender<Result<(), String>>,
+    ) {
         let _lock = match conf::fs::acquire_shared_lock(&self.config_path) {
             Ok(f) => f,
             Err(e) => {
@@ -595,7 +613,25 @@ impl BgpServer {
             cfg.admin_down = true;
         }
 
+        self.remove_peer_routes(peer_ip).await;
+
         let _ = response.send(Ok(()));
+    }
+
+    async fn handle_shutdown(&mut self) {
+        for entry in self.peers.values() {
+            let _ = entry
+                .peer_tx
+                .send(PeerOp::Shutdown(CeaseSubcode::AdministrativeShutdown));
+        }
+
+        // A peer task drops its receiver once the NOTIFICATION is written.
+        let deadline = Instant::now() + SHUTDOWN_WAIT;
+        for (peer_ip, entry) in &self.peers {
+            if timeout_at(deadline, entry.peer_tx.closed()).await.is_err() {
+                warn!(%peer_ip, "timed out waiting for peer to send Cease");
+            }
+        }
     }
 
     fn handle_enable_peer(&mut self, addr: String, response: oneshot::Sender<Result<(), String>>) {
@@ -661,19 +697,14 @@ impl BgpServer {
         };
 
         // Only allow soft reset on Established peers
-        if entry.established_conn().is_none() {
+        let Some(caps) = entry
+            .established_conn()
+            .and_then(|conn| conn.capabilities.as_ref())
+        else {
             let _ = response.send(Err(format!("peer {} not in Established state", addr)));
             return;
-        }
-
-        // Query negotiated capabilities
-        let negotiated = match self.get_negotiated_capabilities(entry).await {
-            Ok(caps) => caps,
-            Err(e) => {
-                let _ = response.send(Err(e));
-                return;
-            }
         };
+        let negotiated = caps.afi_safis();
 
         // Determine which AFI/SAFIs to reset based on parameters
         let afi_safis: Vec<AfiSafi> = match (afi, safi) {
@@ -780,31 +811,6 @@ impl BgpServer {
         let _ = response.send(Ok(()));
     }
 
-    /// Helper to query negotiated capabilities from peer
-    async fn get_negotiated_capabilities(
-        &self,
-        peer_info: &PeerInfo,
-    ) -> Result<Vec<AfiSafi>, String> {
-        let peer_tx = peer_info
-            .established_peer_tx()
-            .ok_or_else(|| "peer not established".to_string())?;
-
-        let (tx, rx) = oneshot::channel();
-        peer_tx
-            .send(PeerOp::GetNegotiatedCapabilities(tx))
-            .map_err(|_| "failed to query peer capabilities".to_string())?;
-
-        let caps = rx
-            .await
-            .map_err(|_| "failed to get peer capabilities".to_string())?;
-
-        if caps.multiprotocol.is_empty() {
-            Err("no negotiated capabilities".to_string())
-        } else {
-            Ok(caps.multiprotocol.into_iter().collect())
-        }
-    }
-
     fn handle_set_peer_graceful_shutdown(
         &mut self,
         addr: String,
@@ -836,7 +842,8 @@ impl BgpServer {
             .peers
             .get(&peer_ip)
             .and_then(|p| p.established_conn())
-            .map(|conn| conn.negotiated_afi_safis().into_iter().collect())
+            .and_then(|conn| conn.capabilities.as_ref())
+            .map(|caps| caps.afi_safis())
             .unwrap_or_default();
 
         if let Some(cfg) = self.config.find_peer_mut(peer_ip) {
@@ -869,7 +876,7 @@ impl BgpServer {
 
         match self.loc_rib.add_local_route(key, attrs) {
             Ok(delta) => {
-                self.propagate_routes(delta, None).await;
+                self.propagate_routes(delta).await;
                 let _ = response.send(Ok(()));
             }
             Err(err) => {
@@ -886,7 +893,7 @@ impl BgpServer {
         info!(?key, "removing route via request");
 
         let delta = self.loc_rib.remove_local_route(&key);
-        self.propagate_routes(delta, None).await;
+        self.propagate_routes(delta).await;
 
         let _ = response.send(Ok(()));
     }
@@ -1892,9 +1899,8 @@ pub(super) fn send_initial_bmp_state(
                     })
                 })
                 .collect();
-            let batches = batch_announcements(&announcements);
-            for batch in batches {
-                let update = batch.to_update(format);
+            let batches = batch_announcements(&announcements, &format.add_path);
+            for update in batches.iter().flat_map(|batch| batch.to_updates(format)) {
                 let _ = task_tx.send(Arc::new(BmpOp::RouteMonitoring {
                     peer_ip,
                     peer_as: asn,

@@ -15,7 +15,9 @@
 use crate::bgp::msg::{AddPathMask, BgpMessage, Message, MessageFormat, PRE_OPEN_FORMAT};
 use crate::bgp::msg_notification::{BgpError, CeaseSubcode, NotificationMessage};
 use crate::bgp::msg_open::OpenMessage;
-use crate::bgp::msg_open_types::{AddPathCapability, GracefulRestartCapability, LlgrCapability};
+use crate::bgp::msg_open_types::{
+    AddPathCapability, AddPathMode, GracefulRestartCapability, LlgrCapability,
+};
 use crate::bgp::msg_route_refresh::RouteRefreshSubtype;
 use crate::bgp::msg_update::UpdateMessage;
 use crate::bgp::multiprotocol::{Afi, AfiSafi, Safi};
@@ -56,6 +58,31 @@ pub struct GracefulRestartState {
     pub loc_rib_received: HashMap<AfiSafi, bool>,
 }
 
+/// RFC 7911 Section 4: per AFI/SAFI, a side sends ADD-PATH if it can send
+/// and the other side can receive.
+fn negotiate_add_path(
+    local: Option<&AddPathCapability>,
+    peer: Option<&AddPathCapability>,
+) -> Option<AddPathCapability> {
+    let (local, peer) = (local?, peer?);
+    let entries: Vec<_> = local
+        .entries
+        .iter()
+        .filter_map(|(afi_safi, local_mode)| {
+            let (_, peer_mode) = peer
+                .entries
+                .iter()
+                .find(|(peer_afi_safi, _)| peer_afi_safi == afi_safi)?;
+            let mode = AddPathMode::from_flags(
+                local_mode.can_send() && peer_mode.can_receive(),
+                local_mode.can_receive() && peer_mode.can_send(),
+            )?;
+            Some((*afi_safi, mode))
+        })
+        .collect();
+    (!entries.is_empty()).then_some(AddPathCapability { entries })
+}
+
 /// BGP capabilities negotiated between peers
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct PeerCapabilities {
@@ -79,9 +106,28 @@ pub struct PeerCapabilities {
 }
 
 impl PeerCapabilities {
-    /// Check if a specific AFI/SAFI is negotiated
+    /// The capabilities in use on a session: those both sides advertised
+    /// (RFC 5492). `local` is what our OPEN advertised.
+    pub fn negotiate(local: &Self, peer: &Self) -> Self {
+        let local_afi_safis: HashSet<AfiSafi> = local.afi_safis().into_iter().collect();
+        PeerCapabilities {
+            multiprotocol: local_afi_safis
+                .intersection(&peer.multiprotocol)
+                .copied()
+                .collect(),
+            route_refresh: local.route_refresh && peer.route_refresh,
+            enhanced_route_refresh: local.enhanced_route_refresh && peer.enhanced_route_refresh,
+            four_octet_asn: local.four_octet_asn.and(peer.four_octet_asn),
+            add_path: negotiate_add_path(local.add_path.as_ref(), peer.add_path.as_ref()),
+            // RFC 4724 Section 4.2: helper procedures depend on the peer's capability
+            graceful_restart: peer.graceful_restart.clone(),
+            llgr: peer.llgr.clone(),
+        }
+    }
+
+    /// Check if a specific AFI/SAFI is negotiated, including implicit IPv4 Unicast
     pub fn supports_afi_safi(&self, afi_safi: &AfiSafi) -> bool {
-        self.multiprotocol.contains(afi_safi)
+        self.afi_safis().contains(afi_safi)
     }
 
     /// Check if peer supports 4-byte ASNs (RFC 6793)
@@ -300,7 +346,6 @@ pub enum PeerOp {
         subtype: RouteRefreshSubtype,
     },
     GetStatistics(oneshot::Sender<PeerStatistics>),
-    GetNegotiatedCapabilities(oneshot::Sender<PeerCapabilities>),
     /// Graceful shutdown - sends CEASE NOTIFICATION with given subcode and closes connection
     Shutdown(CeaseSubcode),
     /// Hard reset - sends CEASE/ADMINISTRATIVE_RESET, closes connection, but keeps task alive
@@ -582,6 +627,19 @@ impl Peer {
             }
         }
         false
+    }
+
+    /// Operator stop: no automatic restart, and no GR restart timer, since
+    /// the server drops the routes GR would have kept.
+    fn set_manually_stopped(&mut self) {
+        self.manually_stopped = true;
+        if let Some(timer) = self
+            .gr_state
+            .as_mut()
+            .and_then(|state| state.restart_timer.take())
+        {
+            timer.abort();
+        }
     }
 
     /// Start Graceful Restart timer (RFC 4724)
@@ -1037,6 +1095,73 @@ pub mod test_helpers {
 mod tests {
     use super::test_helpers::*;
     use super::*;
+
+    #[test]
+    fn test_negotiate_capabilities() {
+        let ipv4 = AfiSafi::new(Afi::Ipv4, Safi::Unicast);
+        let ipv6 = AfiSafi::new(Afi::Ipv6, Safi::Unicast);
+        let add_path = |entries: Vec<(AfiSafi, AddPathMode)>| Some(AddPathCapability { entries });
+        let graceful_restart = Some(GracefulRestartCapability {
+            restart_state: false,
+            restart_time: 120,
+            afi_safi_list: vec![(ipv4, false)],
+        });
+        let caps = |multiprotocol: Vec<AfiSafi>, add_path| PeerCapabilities {
+            multiprotocol: multiprotocol.into_iter().collect(),
+            route_refresh: true,
+            enhanced_route_refresh: true,
+            four_octet_asn: Some(65001),
+            add_path,
+            ..Default::default()
+        };
+        let peer = PeerCapabilities {
+            graceful_restart: graceful_restart.clone(),
+            ..caps(
+                vec![ipv4, ipv6],
+                add_path(vec![
+                    (ipv4, AddPathMode::Receive),
+                    (ipv6, AddPathMode::Both),
+                ]),
+            )
+        };
+
+        // (name, local, expected)
+        let cases = [
+            (
+                "bare OPEN: implied IPv4 Unicast and the peer's GR",
+                PeerCapabilities::default(),
+                PeerCapabilities {
+                    multiprotocol: [ipv4].into_iter().collect(),
+                    graceful_restart: graceful_restart.clone(),
+                    ..Default::default()
+                },
+            ),
+            (
+                "both advertise",
+                caps(vec![ipv4], add_path(vec![(ipv4, AddPathMode::Both)])),
+                PeerCapabilities {
+                    graceful_restart: graceful_restart.clone(),
+                    // ipv6 ADD-PATH is dropped: we did not advertise it
+                    ..caps(vec![ipv4], add_path(vec![(ipv4, AddPathMode::Send)]))
+                },
+            ),
+            (
+                "no ADD-PATH on our side",
+                caps(vec![ipv4, ipv6], None),
+                PeerCapabilities {
+                    graceful_restart: graceful_restart.clone(),
+                    ..caps(vec![ipv4, ipv6], None)
+                },
+            ),
+        ];
+        for (name, local, expected) in cases {
+            assert_eq!(
+                PeerCapabilities::negotiate(&local, &peer),
+                expected,
+                "{name}"
+            );
+        }
+    }
 
     #[tokio::test]
     async fn test_get_idle_hold_time() {
