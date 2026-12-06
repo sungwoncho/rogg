@@ -670,21 +670,6 @@ impl<A: PathIdAllocator> LocRib<A> {
         result
     }
 
-    /// Find all route prefixes in the RIB affected by VRP additions and removals.
-    pub fn affected_prefixes(
-        &self,
-        added: &[crate::bgp::rpki::vrp::Vrp],
-        removed: &[crate::bgp::rpki::vrp::Vrp],
-    ) -> HashSet<IpNetwork> {
-        let mut affected = HashSet::new();
-        for vrp in added.iter().chain(removed) {
-            for prefix in self.subtree_prefixes(&vrp.prefix) {
-                affected.insert(prefix);
-            }
-        }
-        affected
-    }
-
     /// Find all prefixes in the RIB that are subnets of (or equal to) the given prefix.
     pub fn subtree_prefixes(&self, prefix: &IpNetwork) -> Vec<IpNetwork> {
         match prefix {

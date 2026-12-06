@@ -32,9 +32,7 @@ use crate::bgp::wire::msg_update::NextHopAddr;
 use crate::bgp::wire::msg_update_types::AS_TRANS;
 use crate::bgp::wire::multiprotocol::{Afi, AfiSafi, Safi};
 use crate::conf::bgp::{AddPathSend, MaxPrefixAction, MaxPrefixSetting, PeerConfig};
-use crate::net::{
-    get_interface_link_local, interface_ipv4_for_ipv6, interface_ipv6_for_ipv4, IpNetwork,
-};
+use crate::net::{get_interface_link_local, interface_ipv4_for_ipv6, interface_ipv6_for_ipv4};
 use crate::telemetry::{MetricRecord, Unit};
 use std::collections::{HashMap, HashSet};
 use std::net::{IpAddr, Ipv4Addr};
@@ -942,17 +940,22 @@ impl BgpServer {
         self.vrp_table.add(&added);
         self.vrp_table.remove(&removed);
 
-        let affected = self.loc_rib.affected_prefixes(&added, &removed);
+        // Scan adj-rib-in, not loc-rib: routes rejected as invalid are absent
+        // from loc-rib but must be reconsidered when their ROA goes away.
+        let mut changed = VrpTable::new();
+        changed.add(&added);
+        changed.add(&removed);
+        let affected = self.affected_routes(&changed);
         if affected.is_empty() {
             return;
         }
 
         info!(
-            affected_prefixes = affected.len(),
+            affected_peers = affected.len(),
             "re-evaluating routes after VRP change"
         );
 
-        let delta = self.reevaluate_routes(self.affected_routes(&affected));
+        let delta = self.reevaluate_routes(affected);
         if delta.has_changes() {
             self.propagate_routes(delta).await;
         }
@@ -982,21 +985,25 @@ impl BgpServer {
         delta
     }
 
-    /// Collect adj-rib-in routes for the given prefixes from all peers.
-    /// Returns (peer_ip, routes) pairs. Collected upfront so loc_rib can be
-    /// mutated separately (borrow splitting).
-    fn affected_routes(&self, prefixes: &HashSet<IpNetwork>) -> Vec<(IpAddr, Vec<RoutePath>)> {
+    /// Collect adj-rib-in routes covered by any VRP in `changed` from all
+    /// peers. Returns (peer_ip, routes) pairs. Collected upfront so loc_rib can
+    /// be mutated separately (borrow splitting).
+    fn affected_routes(&self, changed: &VrpTable) -> Vec<(IpAddr, Vec<RoutePath>)> {
         let mut result = Vec::new();
         for (&peer_ip, peer_info) in &self.peers {
             let mut routes = Vec::new();
-            for &prefix in prefixes {
-                if let Some(route) = peer_info.adj_rib_in.get_route(&RouteKey::Prefix(prefix)) {
-                    for path in &route.paths {
-                        routes.push(RoutePath {
-                            key: RouteKey::Prefix(prefix),
-                            path: Arc::clone(path),
-                        });
-                    }
+            for route in peer_info.adj_rib_in.get_routes(None) {
+                let RouteKey::Prefix(prefix) = route.key else {
+                    continue;
+                };
+                if changed.covering_vrps(prefix).is_empty() {
+                    continue;
+                }
+                for path in &route.paths {
+                    routes.push(RoutePath {
+                        key: RouteKey::Prefix(prefix),
+                        path: Arc::clone(path),
+                    });
                 }
             }
             if !routes.is_empty() {
