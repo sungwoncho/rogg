@@ -440,6 +440,11 @@ impl<K: Eq + Hash + Copy> ServerOpTimers<K> {
         }
     }
 
+    /// True if a timer exists for the key (running or fired and not yet cleared).
+    pub fn contains(&self, key: &K) -> bool {
+        self.timers.contains_key(key)
+    }
+
     /// Keys with running timers.
     pub fn keys(&self) -> Vec<K> {
         self.timers.keys().copied().collect()
