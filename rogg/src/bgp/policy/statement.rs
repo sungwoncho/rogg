@@ -370,20 +370,25 @@ impl Statement {
         self.conditions.is_empty() || self.conditions.iter().all(|c| c.matches(route_key, path))
     }
 
-    /// Apply all actions if conditions match
-    /// Returns None if no match, Some(accept) if matched
+    /// Apply all actions if conditions match.
+    /// Returns None if the statement doesn't decide: conditions didn't match, or it
+    /// matched but has no accept/reject, so the route goes on to the next statement
+    /// (with any set actions already applied). Returns Some(accept) otherwise.
     pub(super) fn apply(&self, route_key: &RouteKey, path: &mut Path) -> Option<bool> {
-        if self.matches(route_key, path) {
-            let mut accept = true;
-            for action in &self.actions {
-                if !action.apply(path) {
-                    accept = false;
+        if !self.matches(route_key, path) {
+            return None;
+        }
+        let mut decision = None;
+        for action in &self.actions {
+            match action {
+                Action::Accept => decision = decision.or(Some(true)),
+                Action::Reject => decision = Some(false),
+                _ => {
+                    action.apply(path);
                 }
             }
-            Some(accept)
-        } else {
-            None // Didn't match, try next statement
         }
+        decision
     }
 }
 
@@ -1077,7 +1082,9 @@ mod tests {
 
     #[test]
     fn test_statement_no_conditions() {
-        let statement = Statement::new().then(Action::SetLocalPref(100));
+        let statement = Statement::new()
+            .then(Action::SetLocalPref(100))
+            .then(Action::Accept);
         let mut path = create_path(RouteSource::Ebgp {
             peer_ip: test_ip(1),
             bgp_id: std::net::Ipv4Addr::new(1, 1, 1, 1),
@@ -1097,7 +1104,8 @@ mod tests {
         });
         let statement = Statement::new()
             .when(Condition::Prefix(prefix))
-            .then(Action::SetLocalPref(200));
+            .then(Action::SetLocalPref(200))
+            .then(Action::Accept);
         let mut path = create_path(RouteSource::Ebgp {
             peer_ip: test_ip(1),
             bgp_id: std::net::Ipv4Addr::new(1, 1, 1, 1),
@@ -1121,7 +1129,8 @@ mod tests {
         let statement = Statement::new()
             .when(Condition::Prefix(prefix))
             .when(Condition::Neighbor(test_ip(1)))
-            .then(Action::SetLocalPref(200));
+            .then(Action::SetLocalPref(200))
+            .then(Action::Accept);
 
         let mut path1 = create_path(RouteSource::Ebgp {
             peer_ip: test_ip(1),
@@ -1148,9 +1157,29 @@ mod tests {
             bgp_id: std::net::Ipv4Addr::new(1, 1, 1, 1),
         });
         path.attrs_mut().med = Some(100);
-        assert_eq!(statement.apply(&test_prefix_key(), &mut path), Some(true));
+        assert_eq!(statement.apply(&test_prefix_key(), &mut path), None);
         assert_eq!(path.local_pref(), Some(200));
         assert_eq!(path.med(), None);
+    }
+
+    #[test]
+    fn test_set_only_statement_continues_to_next_statement() {
+        let policy = Policy::new("test".to_string())
+            .with(Statement::new().then(Action::SetLocalPref(200)))
+            .with(Statement::new().then(Action::Reject));
+        let mut path = create_path(RouteSource::Ebgp {
+            peer_ip: test_ip(1),
+            bgp_id: std::net::Ipv4Addr::new(1, 1, 1, 1),
+        });
+        assert!(!policy.accept(&test_prefix_key(), &mut path));
+        assert_eq!(path.local_pref(), Some(200));
+
+        let set_only =
+            Policy::new("set".to_string()).with(Statement::new().then(Action::SetLocalPref(200)));
+        assert_eq!(
+            set_only.evaluate(&test_prefix_key(), &mut path),
+            crate::policy::PolicyResult::Continue
+        );
     }
 
     #[test]
@@ -1194,9 +1223,14 @@ mod tests {
             .with(
                 Statement::new()
                     .when(Condition::Prefix(prefix))
-                    .then(Action::SetLocalPref(200)),
+                    .then(Action::SetLocalPref(200))
+                    .then(Action::Accept),
             )
-            .with(Statement::new().then(Action::SetLocalPref(100)));
+            .with(
+                Statement::new()
+                    .then(Action::SetLocalPref(100))
+                    .then(Action::Accept),
+            );
 
         let mut path1 = create_path(RouteSource::Ebgp {
             peer_ip: test_ip(1),
