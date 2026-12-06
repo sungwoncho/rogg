@@ -1843,7 +1843,7 @@ fn statement_block_to_config(block: &StatementBlock) -> Result<StatementConfig, 
     }
     let mut actions = ActionsConfig::default();
     for clause in &block.sets {
-        apply_set_clause(&mut actions, clause);
+        apply_set_clause(&mut actions, clause)?;
     }
     match block.disposition {
         Some(Disposition::Accept) => actions.accept = Some(true),
@@ -1857,69 +1857,126 @@ fn statement_block_to_config(block: &StatementBlock) -> Result<StatementConfig, 
     })
 }
 
+fn set_once<T>(slot: &mut Option<T>, value: T, name: &str) -> Result<(), String> {
+    if slot.is_some() {
+        return Err(format!("duplicate '{}' clause in statement", name));
+    }
+    *slot = Some(value);
+    Ok(())
+}
+
 fn apply_match_clause(
     conditions: &mut ConditionsConfig,
     clause: &MatchClause,
 ) -> Result<(), String> {
     match clause {
-        MatchClause::PrefixSet(r) => conditions.match_prefix_set = Some(match_set_ref_to_config(r)),
-        MatchClause::NeighborSet(r) => {
-            conditions.match_neighbor_set = Some(match_set_ref_to_config(r))
+        MatchClause::PrefixSet(r) => set_once(
+            &mut conditions.match_prefix_set,
+            match_set_ref_to_config(r),
+            "match prefix-set",
+        ),
+        MatchClause::NeighborSet(r) => set_once(
+            &mut conditions.match_neighbor_set,
+            match_set_ref_to_config(r),
+            "match neighbor-set",
+        ),
+        MatchClause::AsPathSet(r) => set_once(
+            &mut conditions.match_as_path_set,
+            match_set_ref_to_config(r),
+            "match as-path-set",
+        ),
+        MatchClause::CommunitySet(r) => set_once(
+            &mut conditions.match_community_set,
+            match_set_ref_to_config(r),
+            "match community-set",
+        ),
+        MatchClause::ExtCommunitySet(r) => set_once(
+            &mut conditions.match_ext_community_set,
+            match_set_ref_to_config(r),
+            "match ext-community-set",
+        ),
+        MatchClause::LargeCommunitySet(r) => set_once(
+            &mut conditions.match_large_community_set,
+            match_set_ref_to_config(r),
+            "match large-community-set",
+        ),
+        MatchClause::Prefix(s) => set_once(&mut conditions.prefix, s.clone(), "match prefix"),
+        MatchClause::Neighbor(s) => set_once(&mut conditions.neighbor, s.clone(), "match neighbor"),
+        MatchClause::HasAsn(v) => set_once(&mut conditions.has_asn, *v, "match has-asn"),
+        MatchClause::RouteType(s) => {
+            set_once(&mut conditions.route_type, s.clone(), "match route-type")
         }
-        MatchClause::AsPathSet(r) => {
-            conditions.match_as_path_set = Some(match_set_ref_to_config(r))
+        MatchClause::Community(s) => {
+            set_once(&mut conditions.community, s.clone(), "match community")
         }
-        MatchClause::CommunitySet(r) => {
-            conditions.match_community_set = Some(match_set_ref_to_config(r))
+        MatchClause::Rpki(v) => set_once(
+            &mut conditions.rpki_validation,
+            rpki_kind_to_config(*v),
+            "match rpki",
+        ),
+        MatchClause::AfiSafi(s) => set_once(&mut conditions.afi_safi, s.clone(), "match afi-safi"),
+        MatchClause::LsNlriType(s) => set_once(
+            &mut conditions.ls_nlri_type,
+            s.clone(),
+            "match ls-nlri-type",
+        ),
+        MatchClause::LsProtocolId(s) => set_once(
+            &mut conditions.ls_protocol_id,
+            s.clone(),
+            "match ls-protocol-id",
+        ),
+        MatchClause::LsInstanceId(v) => {
+            set_once(&mut conditions.ls_instance_id, *v, "match ls-instance-id")
         }
-        MatchClause::ExtCommunitySet(r) => {
-            conditions.match_ext_community_set = Some(match_set_ref_to_config(r))
-        }
-        MatchClause::LargeCommunitySet(r) => {
-            conditions.match_large_community_set = Some(match_set_ref_to_config(r))
-        }
-        MatchClause::Prefix(s) => conditions.prefix = Some(s.clone()),
-        MatchClause::Neighbor(s) => conditions.neighbor = Some(s.clone()),
-        MatchClause::HasAsn(v) => conditions.has_asn = Some(*v),
-        MatchClause::RouteType(s) => conditions.route_type = Some(s.clone()),
-        MatchClause::Community(s) => conditions.community = Some(s.clone()),
-        MatchClause::Rpki(v) => conditions.rpki_validation = Some(rpki_kind_to_config(*v)),
-        MatchClause::AfiSafi(s) => conditions.afi_safi = Some(s.clone()),
-        MatchClause::LsNlriType(s) => conditions.ls_nlri_type = Some(s.clone()),
-        MatchClause::LsProtocolId(s) => conditions.ls_protocol_id = Some(s.clone()),
-        MatchClause::LsInstanceId(v) => conditions.ls_instance_id = Some(*v),
-        MatchClause::LsNodeAs(v) => conditions.ls_node_as = Some(*v),
-        MatchClause::LsNodeRouterId(s) => conditions.ls_node_router_id = Some(s.clone()),
+        MatchClause::LsNodeAs(v) => set_once(&mut conditions.ls_node_as, *v, "match ls-node-as"),
+        MatchClause::LsNodeRouterId(s) => set_once(
+            &mut conditions.ls_node_router_id,
+            s.clone(),
+            "match ls-node-router-id",
+        ),
     }
-    Ok(())
 }
 
-fn apply_set_clause(actions: &mut ActionsConfig, clause: &SetClause) {
+fn apply_set_clause(actions: &mut ActionsConfig, clause: &SetClause) -> Result<(), String> {
     match clause {
-        SetClause::LocalPref(value) => actions.local_pref = Some(*value),
-        SetClause::Med(MedSet::Set(v)) => actions.med = Some(MedActionConfig::Set(*v)),
-        SetClause::Med(MedSet::Remove) => {
-            actions.med = Some(MedActionConfig::Remove { remove: true })
+        SetClause::LocalPref(value) => set_once(&mut actions.local_pref, *value, "set local-pref"),
+        SetClause::Med(MedSet::Set(v)) => {
+            set_once(&mut actions.med, MedActionConfig::Set(*v), "set med")
         }
-        SetClause::Community(op) => {
-            actions.community = Some(CommunityActionConfig {
+        SetClause::Med(MedSet::Remove) => set_once(
+            &mut actions.med,
+            MedActionConfig::Remove { remove: true },
+            "set med",
+        ),
+        SetClause::Community(op) => set_once(
+            &mut actions.community,
+            CommunityActionConfig {
                 operation: community_op_to_str(op.op).to_string(),
                 communities: op.values.clone(),
-            });
-        }
-        SetClause::ExtCommunity(op) => {
-            actions.ext_community = Some(ExtCommunityActionConfig {
+            },
+            "set community",
+        ),
+        SetClause::ExtCommunity(op) => set_once(
+            &mut actions.ext_community,
+            ExtCommunityActionConfig {
                 operation: community_op_to_str(op.op).to_string(),
                 ext_communities: op.values.clone(),
-            });
-        }
-        SetClause::LargeCommunity(op) => {
-            actions.large_community = Some(LargeCommunityActionConfig {
+            },
+            "set ext-community",
+        ),
+        SetClause::LargeCommunity(op) => set_once(
+            &mut actions.large_community,
+            LargeCommunityActionConfig {
                 operation: community_op_to_str(op.op).to_string(),
                 large_communities: op.values.clone(),
-            });
-        }
-        SetClause::SetRpkiState(v) => actions.set_rpki_state = Some(rpki_kind_to_config(*v)),
+            },
+            "set large-community",
+        ),
+        SetClause::SetRpkiState(v) => set_once(
+            &mut actions.set_rpki_state,
+            rpki_kind_to_config(*v),
+            "set rpki-state",
+        ),
     }
 }
 
@@ -3468,6 +3525,44 @@ service bgp {
         assert_eq!(config.log_level, "debug");
         assert_eq!(config.hold_time_secs, 90);
         assert_eq!(config.connect_retry_secs, 10);
+    }
+
+    #[test]
+    fn test_from_conf_duplicate_statement_clauses() {
+        // (statement body, accepted)
+        let cases = [
+            (
+                "match community 100:1\n set community add 500:1\n accept",
+                true,
+            ),
+            (
+                "match community 100:1\n match community 100:2\n accept",
+                false,
+            ),
+            (
+                "match prefix 10.0.0.0/8\n match community 100:1\n accept",
+                true,
+            ),
+            (
+                "set community add 500:1\n set community remove 100:1\n accept",
+                false,
+            ),
+            ("set local-pref 10\n set local-pref 20\n accept", false),
+            ("set med 10\n set med remove\n accept", false),
+        ];
+        for (body, accepted) in cases {
+            let input = format!(
+                "service bgp {{\n asn 65001\n router-id 1.1.1.1\n policy p {{\n statement s {{\n {body}\n }}\n default reject\n }}\n}}"
+            );
+            let result = BgpConfig::from_conf_str(&input);
+            assert_eq!(result.is_ok(), accepted, "{body}: {result:?}");
+            if !accepted {
+                assert!(
+                    result.unwrap_err().to_string().contains("duplicate"),
+                    "{body}"
+                );
+            }
+        }
     }
 
     #[test]
