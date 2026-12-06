@@ -431,6 +431,73 @@ async fn test_next_hop_rewrite_to_ebgp() {
 }
 
 #[tokio::test]
+async fn test_ebgp_filters_learned_cross_family_next_hop() {
+    // RFC 4271 Section 5.1.3, RFC 2545 Section 3: an IPv6 next hop learned over
+    // iBGP is unreachable for the eBGP peer, and the IPv4 session has no local
+    // IPv6 address to rewrite it to, so the route is not advertised.
+    //
+    // Topology: S1(AS65001) -> S2(AS65001) -> S3(AS65002), IPv4 sessions
+    //                          iBGP           eBGP
+    let servers = [
+        (65001, "127.0.0.1:0", Ipv4Addr::new(1, 1, 1, 1)),
+        (65001, "127.0.0.2:0", Ipv4Addr::new(2, 2, 2, 2)),
+        (65002, "127.0.0.3:0", Ipv4Addr::new(3, 3, 3, 3)),
+    ];
+    let mut started = Vec::new();
+    for (asn, addr, router_id) in servers {
+        started.push(start_test_server(BgpConfig::new(asn, addr, router_id, 90)).await);
+    }
+    let Ok(started) = <[TestServer; 3]>::try_from(started) else {
+        panic!("expected three servers");
+    };
+    let [server1, server2, server3] = chain_servers(
+        started,
+        PeerConfig {
+            afi_safis: vec![afi_safi_ipv4_unicast(), afi_safi_ipv6_unicast()],
+            ..PeerConfig::default()
+        },
+    )
+    .await;
+
+    for (prefix, next_hop) in [
+        ("2001:db8:e::/48", "2001:db8:ffff::99"),
+        ("10.0.0.0/24", "192.168.1.100"),
+    ] {
+        announce_route(
+            &server1,
+            RouteParams::Ip(Box::new(IpRouteParams {
+                prefix: prefix.to_string(),
+                next_hop: next_hop.to_string(),
+                ..Default::default()
+            })),
+        )
+        .await;
+    }
+
+    // S3 gets only the IPv4 route, and keeps it that way.
+    let expected = vec![expected_route(
+        "10.0.0.0/24",
+        PathParams::from_peer(&server2),
+    )];
+    poll_rib(&[(&server3, expected.clone())]).await;
+    poll_while(
+        || async {
+            let Ok(routes) = server3
+                .client
+                .list_routes(ListRoutesRequest::default())
+                .await
+            else {
+                return false;
+            };
+            routes_match(&routes, &expected, ExpectPathId::Present)
+        },
+        Duration::from_secs(2),
+        "learned IPv6 route with unreachable next hop reached the eBGP peer",
+    )
+    .await;
+}
+
+#[tokio::test]
 async fn test_local_pref_send_to_ibgp() {
     // RFC 4271 Section 5.1.5: LOCAL_PREF handling
     //

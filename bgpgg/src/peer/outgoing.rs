@@ -422,14 +422,14 @@ fn build_ebgp_next_hop(
     if address_families_match(path.next_hop(), local_next_hop) {
         // Same address family - rewrite to local interface
         Some(local_next_hop.into())
-    } else if !path.next_hop().is_unspecified() {
-        // Cross-family with explicit next hop - preserve it
+    } else if path.source().is_local() && !path.next_hop().is_unspecified() {
+        // Cross-family with explicit next hop on a local route - preserve it
         Some(*path.next_hop())
     } else {
-        // Cross-family without explicit next hop - can't advertise
+        // Learned or unset cross-family next hop is unreachable for the peer
         warn!(
             %prefix,
-            "filtering cross-family route without explicit next hop"
+            "filtering cross-family route without usable next hop"
         );
         None
     }
@@ -1222,7 +1222,7 @@ mod tests {
             peer_asn: u32,
             rs_client: bool,
             next_hop_self: bool,
-            expected: NextHopAddr,
+            expected: Option<NextHopAddr>,
         }
 
         let test_cases = vec![
@@ -1234,7 +1234,7 @@ mod tests {
                 peer_asn: 65000,
                 rs_client: false,
                 next_hop_self: false,
-                expected: NextHopAddr::Ipv4(router_id),
+                expected: Some(NextHopAddr::Ipv4(router_id)),
             },
             TestCase {
                 name: "iBGP: local route with explicit NH -> preserve",
@@ -1244,7 +1244,7 @@ mod tests {
                 peer_asn: 65000,
                 rs_client: false,
                 next_hop_self: false,
-                expected: NextHopAddr::Ipv4(Ipv4Addr::new(192, 168, 1, 1)),
+                expected: Some(NextHopAddr::Ipv4(Ipv4Addr::new(192, 168, 1, 1))),
             },
             TestCase {
                 name: "iBGP: learned route -> preserve NH",
@@ -1258,7 +1258,7 @@ mod tests {
                 peer_asn: 65000,
                 rs_client: false,
                 next_hop_self: false,
-                expected: NextHopAddr::Ipv4(Ipv4Addr::new(192, 168, 2, 1)),
+                expected: Some(NextHopAddr::Ipv4(Ipv4Addr::new(192, 168, 2, 1))),
             },
             TestCase {
                 name: "eBGP: local route with unspecified NH -> set to local",
@@ -1268,7 +1268,7 @@ mod tests {
                 peer_asn: 65001,
                 rs_client: false,
                 next_hop_self: false,
-                expected: NextHopAddr::Ipv4(router_id),
+                expected: Some(NextHopAddr::Ipv4(router_id)),
             },
             TestCase {
                 name: "eBGP: local route with explicit NH -> rewrite to local",
@@ -1278,7 +1278,7 @@ mod tests {
                 peer_asn: 65001,
                 rs_client: false,
                 next_hop_self: false,
-                expected: NextHopAddr::Ipv4(router_id),
+                expected: Some(NextHopAddr::Ipv4(router_id)),
             },
             TestCase {
                 name: "eBGP: learned route -> rewrite to local",
@@ -1291,7 +1291,7 @@ mod tests {
                 peer_asn: 65001,
                 rs_client: false,
                 next_hop_self: false,
-                expected: NextHopAddr::Ipv4(router_id),
+                expected: Some(NextHopAddr::Ipv4(router_id)),
             },
             TestCase {
                 name: "RS client: preserve original NH",
@@ -1304,7 +1304,7 @@ mod tests {
                 peer_asn: 65001,
                 rs_client: true,
                 next_hop_self: false,
-                expected: NextHopAddr::Ipv4(Ipv4Addr::new(192, 168, 3, 1)),
+                expected: Some(NextHopAddr::Ipv4(Ipv4Addr::new(192, 168, 3, 1))),
             },
             TestCase {
                 name: "iBGP + next_hop_self: learned route -> rewrite to local",
@@ -1317,7 +1317,7 @@ mod tests {
                 peer_asn: 65000,
                 rs_client: false,
                 next_hop_self: true,
-                expected: NextHopAddr::Ipv4(router_id),
+                expected: Some(NextHopAddr::Ipv4(router_id)),
             },
             TestCase {
                 name: "iBGP + next_hop_self: local route with unspecified NH -> set to local",
@@ -1327,7 +1327,31 @@ mod tests {
                 peer_asn: 65000,
                 rs_client: false,
                 next_hop_self: true,
-                expected: NextHopAddr::Ipv4(router_id),
+                expected: Some(NextHopAddr::Ipv4(router_id)),
+            },
+            TestCase {
+                name: "eBGP: learned IPv6 NH on IPv4 session -> filter",
+                path_next_hop: NextHopAddr::Ipv6("2001:db8:ffff::99".parse().unwrap()),
+                path_source: RouteSource::Ibgp {
+                    peer_ip: test_ip(1),
+                    bgp_id: test_bgp_id(1),
+                    rr_client: false,
+                },
+                local_asn: 65000,
+                peer_asn: 65001,
+                rs_client: false,
+                next_hop_self: false,
+                expected: None,
+            },
+            TestCase {
+                name: "eBGP: local IPv6 explicit NH on IPv4 session -> preserve",
+                path_next_hop: NextHopAddr::Ipv6("2001:db8:ffff::99".parse().unwrap()),
+                path_source: RouteSource::Local,
+                local_asn: 65000,
+                peer_asn: 65001,
+                rs_client: false,
+                next_hop_self: false,
+                expected: Some(NextHopAddr::Ipv6("2001:db8:ffff::99".parse().unwrap())),
             },
         ];
 
@@ -1344,12 +1368,9 @@ mod tests {
             let result = build_export_next_hop(&path, &ctx, &prefix);
 
             assert_eq!(
-                result,
-                Some(test_case.expected),
+                result, test_case.expected,
                 "Test case '{}' failed: expected {:?}, got {:?}",
-                test_case.name,
-                Some(test_case.expected),
-                result
+                test_case.name, test_case.expected, result
             );
         }
     }

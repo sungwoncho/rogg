@@ -1308,8 +1308,9 @@ async fn test_large_update_is_split() {
     )
     .await;
 
-    // FakePeer reads reject messages over 4096 octets
-    let mut fake = connect_fake_peer(&hub, "127.0.0.3", 65003).await;
+    // FakePeer reads reject messages over 4096 octets. It is an iBGP peer so
+    // the IPv6 next hops are kept (eBGP drops them on an IPv4 session).
+    let mut fake = connect_fake_peer(&hub, "127.0.0.3", 65002).await;
 
     // More of each family than fits in one 4096-octet UPDATE
     let ipv4 = (0..1100).map(|i| (format!("10.{}.{}.0/24", i / 256, i % 256), "192.168.1.1"));
@@ -1318,7 +1319,7 @@ async fn test_large_update_is_split() {
     let format = MessageFormat {
         use_4byte_asn: true,
         add_path: AddPathMask::NONE,
-        is_ebgp: true,
+        is_ebgp: false,
         enhanced_rr: false,
     };
     for is_v4 in [true, false] {
@@ -1351,7 +1352,7 @@ async fn test_large_update_is_split() {
     }
 
     // A new peer gets the table dump: one batch per family, split to fit
-    let mut late = connect_fake_peer(&hub, "127.0.0.4", 65004).await;
+    let mut late = connect_fake_peer(&hub, "127.0.0.4", 65002).await;
     let mut dumped = HashSet::new();
     let mut updates = 0;
     while dumped.len() < prefixes.len() {
