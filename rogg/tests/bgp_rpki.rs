@@ -875,6 +875,32 @@ async fn test_rpki_no_data_available() {
     .await;
 }
 
+/// RFC 8210 Section 8.4: after No Data Available the router keeps sending
+/// Reset Queries every retry interval until the cache has data.
+#[tokio::test]
+async fn test_rpki_no_data_available_retries() {
+    let mut cache = FakeTcpCache::listen().await;
+    let (server1, server2) = setup_rpki_peer(
+        vec![RpkiCacheConfig {
+            address: cache.address(),
+            retry_interval: Some(1),
+            ..Default::default()
+        }],
+        65002,
+    )
+    .await;
+
+    cache.accept().await;
+    cache.read_reset_query().await;
+    cache.send_error(ErrorCode::NoDataAvailable).await;
+
+    // No Serial Notify: the router must retry on its own.
+    cache.read_reset_query().await;
+    cache.send_vrps(&[vrp4(10, 0, 0, 0, 8, 24, 65002)]).await;
+
+    announce_and_verify_rpki(&server2, &server1, "10.0.0.0/24", RpkiValidation::RpkiValid).await;
+}
+
 /// RFC 8210 Section 5.1: Session ID mismatch in Cache Response.
 /// Router must flush all data and reset.
 #[tokio::test]
