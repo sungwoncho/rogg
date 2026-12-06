@@ -258,6 +258,11 @@ established peer, then each peer's current routes. Messages are batched
 (up to 100 messages or 100 ms). A lost collector is retried with backoff,
 up to 30 seconds.
 
+Route Monitoring reports routes as the peer sent them, before our checks
+and import policy (the Adj-RIB-In). A route that fails a check, like an AS
+path loop, is still sent as an announcement, the same as in that first
+dump.
+
 ```
 service bgp {
   bmp-server 127.0.0.1:11019 {

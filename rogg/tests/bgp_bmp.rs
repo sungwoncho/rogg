@@ -722,3 +722,46 @@ async fn test_route_monitoring_large_update_is_split() {
         "withdrawals were never coalesced, test proves nothing"
     );
 }
+
+/// Route Monitoring is pre-policy Adj-RIB-In (RFC 7854 Section 5): a route
+/// rejected by AS loop detection is reported as an announcement, not a withdrawal.
+#[tokio::test]
+async fn test_route_monitoring_reports_rejected_route_as_announced() {
+    let mut bmp_server = FakeBmpServer::new().await;
+    let (mut server1, server2) = setup_two_peered_servers(PeerConfig::default()).await;
+    setup_bmp_monitoring(&mut server1, &mut bmp_server).await;
+    let _peer_up = bmp_server.read_peer_up().await;
+
+    // AS_PATH contains server1's own ASN, so server1 rejects the route.
+    announce_route(
+        &server2,
+        RouteParams::Ip(Box::new(IpRouteParams {
+            prefix: "10.66.0.0/24".to_string(),
+            next_hop: "192.168.1.1".to_string(),
+            as_path: vec![as_sequence(vec![server1.asn])],
+            ..Default::default()
+        })),
+    )
+    .await;
+
+    bmp_server
+        .assert_route_monitoring(&ExpectedRouteMonitoring {
+            peer_addr: server2.address,
+            peer_as: server2.asn,
+            peer_bgp_id: u32::from(server2.client.router_id),
+            peer_flags: 0,
+            nlri: vec![IpNetwork::V4(Ipv4Net {
+                address: Ipv4Addr::new(10, 66, 0, 0),
+                prefix_length: 24,
+            })],
+            withdrawn: vec![],
+        })
+        .await;
+
+    let routes = server1
+        .client
+        .list_routes(ListRoutesRequest::default())
+        .await
+        .unwrap();
+    assert!(routes.is_empty(), "rejected route must stay out of loc-rib");
+}
