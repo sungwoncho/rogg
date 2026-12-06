@@ -169,7 +169,13 @@ pub(super) fn extract_capabilities(open_msg: &OpenMessage) -> PeerCapabilities {
             }
             BgpCapabiltyCode::AddPath => {
                 // RFC 7911: Parse ADD-PATH capability
-                capabilities.add_path = cap.as_add_path();
+                // RFC 5492 Section 4: a capability may appear more than once; merge entries.
+                if let Some(parsed) = cap.as_add_path() {
+                    match capabilities.add_path.as_mut() {
+                        Some(existing) => existing.entries.extend(parsed.entries),
+                        None => capabilities.add_path = Some(parsed),
+                    }
+                }
             }
             BgpCapabiltyCode::EnhancedRouteRefresh => {
                 capabilities.enhanced_route_refresh = true;
@@ -856,6 +862,28 @@ mod tests {
                 name
             );
         }
+    }
+
+    #[test]
+    fn test_extract_capabilities_add_path_multiple_tlvs() {
+        let ipv4_uni = AfiSafi::new(Afi::Ipv4, Safi::Unicast);
+        let ipv6_uni = AfiSafi::new(Afi::Ipv6, Safi::Unicast);
+        let mut open_msg = OpenMessage::new(65001, 180, u32::from(Ipv4Addr::new(1, 1, 1, 1)));
+        open_msg.optional_params = vec![
+            OptionalParam::from_capabilities(vec![Capability::new_add_path(&[(
+                ipv4_uni,
+                AddPathMode::Both,
+            )])]),
+            OptionalParam::from_capabilities(vec![Capability::new_add_path(&[(
+                ipv6_uni,
+                AddPathMode::Receive,
+            )])]),
+        ];
+
+        let add_path = extract_capabilities(&open_msg).add_path.unwrap();
+        assert_eq!(add_path.entries.len(), 2);
+        assert!(add_path.entries.contains(&(ipv4_uni, AddPathMode::Both)));
+        assert!(add_path.entries.contains(&(ipv6_uni, AddPathMode::Receive)));
     }
 
     #[tokio::test]
