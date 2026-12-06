@@ -15,12 +15,14 @@
 mod utils;
 pub use utils::*;
 
-use bgpgg::bgp::msg_update::PathAttrValue;
-use bgpgg::bgp::msg_update_types::{attr_flags, attr_type_code, NextHopAddr};
+use bgpgg::bgp::msg::{AddPathMask, Message, MessageFormat, MAX_MESSAGE_SIZE};
+use bgpgg::bgp::msg_update::{PathAttrValue, UpdateMessage};
+use bgpgg::bgp::msg_update_types::{attr_flags, attr_type_code, NextHopAddr, Nlri};
 use bgpgg::grpc::proto::{
-    remove_route_request, route, BgpState, ListRoutesRequest, Origin, RemoveRouteRequest, RibType,
-    Route, SessionConfig,
+    add_route_request, remove_route_request, route, AddIpRouteRequest, AddRouteRequest, BgpState,
+    ListRoutesRequest, Origin, RemoveRouteRequest, RibType, Route, SessionConfig,
 };
+use bgpgg::net::IpNetwork;
 use conf::bgp::BgpConfig;
 use conf::language_bgp::OriginateRoute;
 use std::net::{Ipv4Addr, Ipv6Addr};
@@ -880,6 +882,68 @@ async fn test_next_hop_self() {
     }
 }
 
+/// next-hop-self has no IPv6 address of its own on an IPv4 session, so IPv6
+/// routes are not sent. IPv4 routes still get our address.
+#[tokio::test]
+async fn test_next_hop_self_cross_family() {
+    let server_a = start_test_server(BgpConfig::new(
+        65001,
+        "127.0.0.1:0",
+        Ipv4Addr::new(1, 1, 1, 1),
+        90,
+    ))
+    .await;
+    let server_b = start_test_server(BgpConfig::new(
+        65001,
+        "127.0.0.2:0",
+        Ipv4Addr::new(2, 2, 2, 2),
+        90,
+    ))
+    .await;
+    peer_servers_with_config(
+        &server_a,
+        &server_b,
+        SessionConfig {
+            next_hop_self: Some(true),
+            afi_safis: vec![afi_safi_ipv4_unicast(), afi_safi_ipv6_unicast()],
+            ..Default::default()
+        },
+    )
+    .await;
+
+    // The IPv4 route is announced last, so once it arrives the IPv6 route
+    // has already been filtered.
+    for (prefix, next_hop) in [
+        ("2001:db8:1::/48", "2001:db8::1"),
+        ("10.0.0.0/24", "192.168.1.1"),
+    ] {
+        announce_route(
+            &server_a,
+            RouteParams::Ip(Box::new(IpRouteParams {
+                prefix: prefix.to_string(),
+                next_hop: next_hop.to_string(),
+                ..Default::default()
+            })),
+        )
+        .await;
+    }
+
+    poll_rib(&[(
+        &server_b,
+        vec![expected_route(
+            "10.0.0.0/24",
+            PathParams {
+                next_hop: server_a.address.to_string(),
+                peer_address: server_a.address.to_string(),
+                origin: Some(Origin::Igp),
+                local_pref: Some(100),
+                ..Default::default()
+            },
+        )],
+    )])
+    .await;
+}
+
 // ---- GTSM TTL security (RFC 5082) ----
 
 // Happy path: both peers set ttl_min=255. Over loopback, TTL is not decremented,
@@ -1286,4 +1350,152 @@ async fn test_originate_propagates_at_startup() {
 
     assert!(has_route(&server1, "10.99.0.0/24").await);
     assert!(!has_route(&server1, "not-a-prefix").await);
+}
+
+/// RFC 4271 Section 4: a withdrawal of many prefixes must be split into
+/// UPDATEs of at most 4096 octets.
+#[tokio::test]
+async fn test_large_withdrawal_is_split() {
+    let afi_safis = vec![afi_safi_ipv4_unicast(), afi_safi_ipv6_unicast()];
+    let [source, hub] = chain_servers(
+        [
+            start_test_server(test_config(65001, 1)).await,
+            start_test_server(test_config(65002, 2)).await,
+        ],
+        PeerConfig {
+            afi_safis: afi_safis.clone(),
+            ..PeerConfig::default()
+        },
+    )
+    .await;
+
+    // FakePeer reads reject messages over 4096 octets
+    let mut fake = FakePeer::new("127.0.0.3:0", 65003).await;
+    hub.client
+        .add_peer(
+            "127.0.0.3".to_string(),
+            Some(SessionConfig {
+                port: Some(fake.port() as u32),
+                afi_safis,
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap();
+    apply_export_accept_all(&hub, "127.0.0.3").await;
+    fake.accept_and_handshake(
+        65003,
+        Ipv4Addr::new(3, 3, 3, 3),
+        Some(vec![
+            build_multiprotocol_capability_ipv4_unicast(),
+            build_multiprotocol_capability_ipv6_unicast(),
+            build_capability_4byte_asn(65003),
+        ]),
+    )
+    .await;
+
+    // More of each family than fits in one 4096-octet UPDATE
+    let ipv4 = (0..1100).map(|i| (format!("10.{}.{}.0/24", i / 256, i % 256), "192.168.1.1"));
+    let ipv6 = (0..700).map(|i| (format!("2001:db8:{i:x}::/48"), "2001:db8::1"));
+    let prefixes: Vec<_> = ipv4.chain(ipv6).collect();
+    let format = MessageFormat {
+        use_4byte_asn: true,
+        add_path: AddPathMask::NONE,
+        is_ebgp: true,
+        enhanced_rr: false,
+    };
+    for is_v4 in [true, false] {
+        let nlri: Vec<Nlri> = prefixes
+            .iter()
+            .map(|(prefix, _)| Nlri {
+                prefix: prefix.parse().unwrap(),
+                path_id: None,
+            })
+            .filter(|nlri| matches!(nlri.prefix, IpNetwork::V4(_)) == is_v4)
+            .collect();
+        let unsplit = UpdateMessage::new_withdraw(nlri, format).serialize().len();
+        assert!(unsplit > MAX_MESSAGE_SIZE as usize, "{unsplit} octets fits");
+    }
+    let routes = prefixes
+        .iter()
+        .map(|(prefix, next_hop)| AddRouteRequest {
+            route: Some(add_route_request::Route::Ip(Box::new(AddIpRouteRequest {
+                prefix: prefix.clone(),
+                next_hop: next_hop.to_string(),
+                ..Default::default()
+            }))),
+        })
+        .collect();
+    source.client.add_route_stream(routes).await.unwrap();
+
+    let mut announced = 0;
+    while announced < prefixes.len() {
+        announced += fake.read_update().await.nlri_list().len();
+    }
+
+    // Losing the source makes the hub withdraw everything at once
+    hub.remove_peer(&source).await;
+
+    let mut withdrawn = 0;
+    while withdrawn < prefixes.len() {
+        withdrawn += fake.read_update().await.withdrawn_routes().len();
+    }
+    assert_eq!(withdrawn, prefixes.len());
+}
+
+// The peer whose UPDATE changes the best path must also get the resulting
+// withdrawal or replacement.
+#[tokio::test]
+async fn test_best_path_change_updates_originating_peer() {
+    let (hub, [spoke1, spoke2]) =
+        setup_hub_spoke_servers(65000, [65001, 65002], PeerConfig::default()).await;
+    apply_permit_all_routes(&hub, &spoke1).await;
+    apply_permit_all_routes(&hub, &spoke2).await;
+    let prefix = "10.0.0.0/24";
+    let route = |as_path| {
+        RouteParams::Ip(Box::new(IpRouteParams {
+            prefix: prefix.to_string(),
+            next_hop: "192.168.1.1".to_string(),
+            as_path,
+            ..Default::default()
+        }))
+    };
+    // Longer AS_PATH, so spoke2's path is preferred by the hub.
+    announce_route(&spoke1, route(vec![as_sequence(vec![65100])])).await;
+    poll_until(
+        || has_adj_out_route(&hub, &spoke2, prefix),
+        "hub did not advertise spoke1's path to spoke2",
+    )
+    .await;
+
+    // spoke2 takes over the best path: the hub withdraws what it sent spoke2.
+    announce_route(&spoke2, route(vec![])).await;
+    poll_until(
+        || async { !has_adj_out_route(&hub, &spoke2, prefix).await },
+        "hub did not withdraw the old path from spoke2",
+    )
+    .await;
+
+    // spoke2 withdraws: the hub sends it spoke1's path again.
+    spoke2
+        .client
+        .remove_route(RemoveRouteRequest {
+            key: Some(remove_route_request::Key::Prefix(prefix.to_string())),
+        })
+        .await
+        .expect("Failed to withdraw route");
+    poll_rib(&[(
+        &spoke2,
+        vec![expected_route(
+            prefix,
+            PathParams {
+                as_path: vec![as_sequence(vec![65000, 65001, 65100])],
+                next_hop: hub.address.to_string(),
+                peer_address: hub.address.to_string(),
+                local_pref: Some(100),
+                ..PathParams::from_peer(&hub)
+            },
+        )],
+    )])
+    .await;
 }

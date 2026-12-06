@@ -19,11 +19,13 @@ pub use super::msg_update_types::{
 };
 
 use super::bgpls_attr::LsAttr;
-use super::bgpls_nlri::LsNlri;
-use super::msg::{Message, MessageFormat, MessageType};
+use super::bgpls_nlri::{write_ls_nlri_list, LsNlri};
+use super::byte_reader::ByteReader;
+use super::msg::{Message, MessageFormat, MessageType, MAX_MESSAGE_SIZE, MIN_UPDATE_SIZE};
+use super::msg_notification::{BgpError, UpdateMessageError};
 use super::msg_update_codec::{
-    format_bytes_hex, read_path_attributes, validate_update_message_lengths,
-    validate_well_known_mandatory_attributes, write_nlri_list, write_path_attributes,
+    format_bytes_hex, read_path_attributes, validate_well_known_mandatory_attributes,
+    write_nlri_list, write_path_attributes,
 };
 use super::msg_update_types::{
     make_nlri_list, MpReachNlri, MpUnreachNlri, Nlri, AS_TRANS, MAX_2BYTE_ASN,
@@ -34,9 +36,44 @@ use crate::log::warn;
 use crate::net::IpNetwork;
 use crate::rib::Path;
 use std::collections::HashSet;
+use std::mem;
+use std::slice;
 
-pub(super) const WITHDRAWN_ROUTES_LENGTH_SIZE: usize = 2;
-pub(super) const TOTAL_ATTR_LENGTH_SIZE: usize = 2;
+/// MP_UNREACH_NLRI attribute header: flags, type, extended length (2), AFI (2), SAFI (1).
+const MP_UNREACH_HEADER_SIZE: usize = 7;
+
+/// Room left for withdrawn NLRI in one UPDATE: in Withdrawn Routes, or
+/// inside MP_UNREACH_NLRI (RFC 4271 Section 4).
+const WITHDRAWN_ROUTES_BUDGET: usize = (MAX_MESSAGE_SIZE - MIN_UPDATE_SIZE) as usize;
+const MP_UNREACH_BUDGET: usize = WITHDRAWN_ROUTES_BUDGET - MP_UNREACH_HEADER_SIZE;
+
+/// Split `items` in order into chunks whose encoded size fits `budget`. An item
+/// larger than `budget` gets a chunk of its own.
+fn chunk_by_size<T>(items: Vec<T>, budget: usize, size: impl Fn(&T) -> usize) -> Vec<Vec<T>> {
+    let mut chunks = Vec::new();
+    let mut chunk = Vec::new();
+    let mut used = 0;
+    for item in items {
+        let item_size = size(&item);
+        if !chunk.is_empty() && used + item_size > budget {
+            chunks.push(mem::take(&mut chunk));
+            used = 0;
+        }
+        used += item_size;
+        chunk.push(item);
+    }
+    if !chunk.is_empty() {
+        chunks.push(chunk);
+    }
+    chunks
+}
+
+fn malformed_attribute_list() -> ParserError {
+    ParserError::BgpError {
+        error: BgpError::UpdateMessageError(UpdateMessageError::MalformedAttributeList),
+        data: Vec::new(),
+    }
+}
 
 impl UpdateMessage {
     /// Create an UPDATE for IP routes. IPv4 -> traditional NLRI + NEXT_HOP attr,
@@ -157,6 +194,34 @@ impl UpdateMessage {
             nlri_list: vec![],
             format,
         }
+    }
+
+    /// Withdrawal UPDATEs of at most MAX_MESSAGE_SIZE octets (RFC 4271 Section 4).
+    /// IPv4 goes in Withdrawn Routes and IPv6 in MP_UNREACH_NLRI, in separate UPDATEs.
+    pub fn new_withdraws(withdrawn: Vec<Nlri>, format: MessageFormat) -> Vec<Self> {
+        let (ipv4, ipv6): (Vec<_>, Vec<_>) = withdrawn
+            .into_iter()
+            .partition(|nlri| matches!(nlri.prefix, IpNetwork::V4(_)));
+        let size = |nlri: &Nlri| write_nlri_list(slice::from_ref(nlri)).len();
+        let ipv4 = chunk_by_size(ipv4, WITHDRAWN_ROUTES_BUDGET, size);
+        let ipv6 = chunk_by_size(ipv6, MP_UNREACH_BUDGET, size);
+        ipv4.into_iter()
+            .chain(ipv6)
+            .map(|chunk| Self::new_withdraw(chunk, format))
+            .collect()
+    }
+
+    /// BGP-LS withdrawal UPDATEs of at most MAX_MESSAGE_SIZE octets.
+    pub fn new_ls_withdraws(
+        ls_withdrawn: Vec<LsNlri>,
+        afi_safi: AfiSafi,
+        format: MessageFormat,
+    ) -> Vec<Self> {
+        let size = |nlri: &LsNlri| write_ls_nlri_list(slice::from_ref(nlri)).len();
+        chunk_by_size(ls_withdrawn, MP_UNREACH_BUDGET, size)
+            .into_iter()
+            .map(|chunk| Self::new_ls_withdraw(chunk, afi_safi, format))
+            .collect()
     }
 
     /// Create a withdrawal UPDATE for BGP-LS routes via MP_UNREACH_NLRI.
@@ -422,7 +487,6 @@ impl UpdateMessage {
                 .collect();
             segments_2byte.push(AsPathSegment {
                 segment_type: seg.segment_type,
-                segment_len: seg.segment_len,
                 asn_list: asn_list_2byte,
             });
         }
@@ -638,23 +702,29 @@ impl UpdateMessage {
     }
 
     pub fn from_bytes(bytes: Vec<u8>, format: MessageFormat) -> Result<UpdateMessage, ParserError> {
-        let body_length = bytes.len();
-        let data = &bytes[..];
+        let data = bytes.as_slice();
 
         // Standard withdrawn/NLRI fields are always IPv4 Unicast (RFC 4271)
         let ipv4_unicast = AfiSafi::new(Afi::Ipv4, Safi::Unicast);
         let ipv4_add_path = format.add_path.contains(&ipv4_unicast);
 
-        let mut offset = 0;
-
-        let withdrawn_routes_len = u16::from_be_bytes([data[0], data[1]]) as usize;
-        offset += WITHDRAWN_ROUTES_LENGTH_SIZE;
+        // RFC 4271 Section 4.3 layout. Length fields that don't fit the body
+        // are Malformed Attribute List (RFC 4271 Section 6.3).
+        let mut body = ByteReader::new(data);
+        let withdrawn_routes_len = body.u16().map_err(|_| malformed_attribute_list())?;
+        let withdrawn = body
+            .bytes(withdrawn_routes_len.into())
+            .map_err(|_| malformed_attribute_list())?;
+        let total_path_attributes_len = body.u16().map_err(|_| malformed_attribute_list())?;
+        let attrs = body
+            .bytes(total_path_attributes_len.into())
+            .map_err(|_| malformed_attribute_list())?;
+        let nlri = body.rest();
 
         // RFC 7606 Section 3: syntactically incorrect Withdrawn Routes field
-        // SHOULD be handled as treat-as-withdraw. Skip ahead using
-        // withdrawn_routes_len and treat the entire UPDATE as a withdrawal.
+        // SHOULD be handled as treat-as-withdraw.
         let (withdrawn_routes, mut treat_as_withdraw) =
-            match parse_nlri_list(&data[offset..offset + withdrawn_routes_len], ipv4_add_path) {
+            match parse_nlri_list(withdrawn, ipv4_add_path) {
                 Ok(routes) => (routes, false),
                 Err(_) => {
                     warn!(
@@ -664,26 +734,13 @@ impl UpdateMessage {
                     (vec![], true)
                 }
             };
-        offset += withdrawn_routes_len;
 
-        let total_path_attributes_len =
-            u16::from_be_bytes([data[offset], data[offset + 1]]) as usize;
-
-        validate_update_message_lengths(
-            withdrawn_routes_len,
-            total_path_attributes_len,
-            body_length,
-        )?;
-        offset += TOTAL_ATTR_LENGTH_SIZE;
-
-        let (path_attributes, attr_treat_as_withdraw) =
-            read_path_attributes(&data[offset..offset + total_path_attributes_len], format)?;
+        let (path_attributes, attr_treat_as_withdraw) = read_path_attributes(attrs, format)?;
         treat_as_withdraw |= attr_treat_as_withdraw;
-        offset += total_path_attributes_len;
 
         let nlri_list: Vec<Nlri> = match total_path_attributes_len {
             0 => vec![],
-            _ => parse_nlri_list(&data[offset..], ipv4_add_path)?,
+            _ => parse_nlri_list(nlri, ipv4_add_path)?,
         };
 
         // RFC 4271 Section 5 + RFC 4760 Section 3: ORIGIN and AS_PATH must
@@ -700,15 +757,10 @@ impl UpdateMessage {
                 &nlri_list,
                 has_mp_reach_nlri,
                 &path_attributes,
-                total_path_attributes_len,
+                total_path_attributes_len.into(),
             ) {
                 warn!("treat-as-withdraw with no reachable NLRI, escalating to session reset per RFC 7606 Section 5.2");
-                return Err(ParserError::BgpError {
-                    error: super::msg_notification::BgpError::UpdateMessageError(
-                        super::msg_notification::UpdateMessageError::MalformedAttributeList,
-                    ),
-                    data: Vec::new(),
-                });
+                return Err(malformed_attribute_list());
             }
 
             // Collect all routes from every source into withdrawals
@@ -729,9 +781,9 @@ impl UpdateMessage {
             ))
         } else {
             Ok(UpdateMessage {
-                withdrawn_routes_len: withdrawn_routes_len as u16,
+                withdrawn_routes_len,
                 withdrawn_routes,
-                total_path_attributes_len: total_path_attributes_len as u16,
+                total_path_attributes_len,
                 path_attributes,
                 nlri_list,
                 format,
@@ -1103,7 +1155,6 @@ mod tests {
                             segments: vec![
                                 AsPathSegment {
                                     segment_type: AsPathSegmentType::AsSet,
-                                    segment_len: 2,
                                     asn_list: vec![16, 274],
                                 }
                             ]
@@ -1154,7 +1205,6 @@ mod tests {
                             segments: vec![
                                 AsPathSegment {
                                     segment_type: AsPathSegmentType::AsSet,
-                                    segment_len: 2,
                                     asn_list: vec![16, 274],
                                 }
                             ]
@@ -1301,6 +1351,88 @@ mod tests {
         // 192.168.1.0/24 = 1 byte (prefix length) + 3 bytes (address) = 4 bytes
         // Total = 8 bytes
         assert_eq!(message.withdrawn_routes_len, 8);
+    }
+
+    #[test]
+    fn test_chunk_by_size() {
+        // Each item is (name, size); expected chunks list item names
+        type Case = (&'static str, Vec<(char, usize)>, Vec<&'static str>);
+        let budget = 10;
+        let cases: Vec<Case> = vec![
+            ("empty", vec![], vec![]),
+            ("all fit", vec![('a', 3), ('b', 3), ('c', 3)], vec!["abc"]),
+            ("exactly budget", vec![('a', 5), ('b', 5)], vec!["ab"]),
+            (
+                "one over",
+                vec![('a', 5), ('b', 5), ('c', 1)],
+                vec!["ab", "c"],
+            ),
+            (
+                "several chunks",
+                vec![('a', 4), ('b', 4), ('c', 4), ('d', 4), ('e', 4)],
+                vec!["ab", "cd", "e"],
+            ),
+            (
+                "keeps order",
+                vec![('a', 6), ('b', 2), ('c', 6), ('d', 2)],
+                vec!["ab", "cd"],
+            ),
+            (
+                "item over budget",
+                vec![('a', 2), ('b', 12), ('c', 2)],
+                vec!["a", "b", "c"],
+            ),
+        ];
+        for (name, items, expected) in cases {
+            let chunks: Vec<String> = chunk_by_size(items, budget, |(_, size)| *size)
+                .into_iter()
+                .map(|chunk| chunk.into_iter().map(|(item, _)| item).collect())
+                .collect();
+            assert_eq!(chunks, expected, "{name}");
+        }
+    }
+
+    #[test]
+    fn test_new_withdraws_fit_max_message_size() {
+        let ipv4 = |i: u32| Nlri {
+            prefix: IpNetwork::V4(Ipv4Net {
+                address: Ipv4Addr::from(0x0a00_0000 + (i << 8)),
+                prefix_length: 24,
+            }),
+            path_id: None,
+        };
+        let ipv6 = |i: u32| Nlri {
+            prefix: IpNetwork::V6(Ipv6Net {
+                address: Ipv6Addr::from((0x2001_0db8_u128 << 96) + (u128::from(i) << 80)),
+                prefix_length: 48,
+            }),
+            path_id: Some(i),
+        };
+        // (IPv4 count, IPv6 count, format, expected UPDATE count)
+        let cases = [
+            (0, 0, DEFAULT_FORMAT, 0),
+            (1, 0, DEFAULT_FORMAT, 1),
+            (1, 1, DEFAULT_FORMAT, 2),
+            (1018, 0, DEFAULT_FORMAT, 1), // 1018 * 4 bytes = 4072, just fits
+            (1019, 0, DEFAULT_FORMAT, 2),
+            (3000, 700, ADDPATH_FORMAT, 5), // 3 IPv4 + 2 IPv6 (11 bytes each with path ID)
+        ];
+        for (v4_count, v6_count, format, expected) in cases {
+            let withdrawn: Vec<Nlri> = (0..v4_count)
+                .map(ipv4)
+                .chain((0..v6_count).map(ipv6))
+                .collect();
+            let updates = UpdateMessage::new_withdraws(withdrawn.clone(), format);
+            assert_eq!(updates.len(), expected, "{v4_count}/{v6_count}");
+
+            let mut sent = Vec::new();
+            for update in &updates {
+                let bytes = update.serialize();
+                assert!(bytes.len() <= MAX_MESSAGE_SIZE as usize, "{}", bytes.len());
+                sent.extend(update.withdrawn_routes());
+            }
+            assert_eq!(sent, withdrawn, "{v4_count}/{v6_count}");
+        }
     }
 
     #[test]
@@ -1564,26 +1696,34 @@ mod tests {
     }
 
     #[test]
-    fn test_malformed_attribute_list_lengths_too_large() {
-        // Create a message with Withdrawn Routes Length + Total Attribute Length + 4 > body_length
-        let input: &[u8] = &[
-            0x00, 0x04, // Withdrawn routes length = 4
-            0x18, 0x0a, 0x0b, 0x0c, // Withdrawn route data (4 bytes: /24 prefix)
-            0x00,
-            0x64, // Total path attribute length = 100
-                  // Body ends here (8 bytes total), but we claim 100 bytes of attributes
-                  // Check: 4 + 100 + 4 = 108 > 8, should error
+    fn test_malformed_attribute_list_lengths() {
+        // RFC 4271 Section 6.3: length fields that don't fit the body
+        let test_cases: Vec<(&str, Vec<u8>)> = vec![
+            ("empty body", vec![]),
+            ("1-byte body", vec![0x00]),
+            ("withdrawn len only", vec![0x00, 0x00]),
+            ("withdrawn len exceeds body", vec![0x00, 0x10]),
+            ("no attr len after withdrawn", vec![0x00, 0x01, 0x08]),
+            ("1-byte attr len", vec![0x00, 0x01, 0x08, 0x00]),
+            (
+                "attr len exceeds body",
+                vec![0x00, 0x04, 0x18, 0x0a, 0x0b, 0x0c, 0x00, 0x64],
+            ),
         ];
 
-        match UpdateMessage::from_bytes(input.to_vec(), DEFAULT_FORMAT) {
-            Err(ParserError::BgpError { error, data }) => {
-                assert_eq!(
-                    error,
-                    BgpError::UpdateMessageError(UpdateMessageError::MalformedAttributeList)
-                );
-                assert_eq!(data, Vec::<u8>::new());
+        for (name, input) in test_cases {
+            match UpdateMessage::from_bytes(input, DEFAULT_FORMAT) {
+                Err(ParserError::BgpError { error, data }) => {
+                    assert_eq!(
+                        error,
+                        BgpError::UpdateMessageError(UpdateMessageError::MalformedAttributeList),
+                        "{}",
+                        name
+                    );
+                    assert_eq!(data, Vec::<u8>::new(), "{}", name);
+                }
+                other => panic!("{}: expected MalformedAttributeList, got {:?}", name, other),
             }
-            _ => panic!("Expected MalformedAttributeList error"),
         }
     }
 
@@ -1938,7 +2078,6 @@ mod tests {
             (
                 vec![AsPathSegment {
                     segment_type: AsPathSegmentType::AsSequence,
-                    segment_len: 2,
                     asn_list: vec![100, 200],
                 }],
                 Some(100),
@@ -1946,7 +2085,6 @@ mod tests {
             (
                 vec![AsPathSegment {
                     segment_type: AsPathSegmentType::AsSet,
-                    segment_len: 2,
                     asn_list: vec![300, 400],
                 }],
                 Some(300),
@@ -1955,12 +2093,10 @@ mod tests {
                 vec![
                     AsPathSegment {
                         segment_type: AsPathSegmentType::AsSequence,
-                        segment_len: 1,
                         asn_list: vec![500],
                     },
                     AsPathSegment {
                         segment_type: AsPathSegmentType::AsSequence,
-                        segment_len: 1,
                         asn_list: vec![600],
                     },
                 ],
@@ -1979,7 +2115,6 @@ mod tests {
         let mut path = test_path();
         path.attrs_mut().as_path = vec![AsPathSegment {
             segment_type: AsPathSegmentType::AsSequence,
-            segment_len: 2,
             asn_list: vec![65001, 65002],
         }];
         let msg = UpdateMessage::new(&path, vec![], DEFAULT_FORMAT);
@@ -2092,7 +2227,6 @@ mod tests {
         let attrs = path.attrs_mut();
         attrs.as_path = vec![AsPathSegment {
             segment_type: AsPathSegmentType::AsSequence,
-            segment_len: 1,
             asn_list: vec![65002],
         }];
         attrs.next_hop = next_hop;
@@ -2117,7 +2251,6 @@ mod tests {
         let attrs = path.attrs_mut();
         attrs.as_path = vec![AsPathSegment {
             segment_type: AsPathSegmentType::AsSequence,
-            segment_len: 1,
             asn_list: vec![65001],
         }];
         attrs.next_hop = NextHopAddr::Ipv4(Ipv4Addr::new(192, 168, 1, 1));
@@ -2129,7 +2262,6 @@ mod tests {
             value: PathAttrValue::As4Path(AsPath {
                 segments: vec![AsPathSegment {
                     segment_type: AsPathSegmentType::AsSequence,
-                    segment_len: 1,
                     asn_list: vec![4200000001],
                 }],
             }),
@@ -2166,7 +2298,6 @@ mod tests {
         let attrs = path.attrs_mut();
         attrs.as_path = vec![AsPathSegment {
             segment_type: AsPathSegmentType::AsSequence,
-            segment_len: 2,
             asn_list: vec![65001, 65002],
         }];
         attrs.next_hop = NextHopAddr::Ipv4(Ipv4Addr::new(192, 168, 1, 1));
