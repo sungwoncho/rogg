@@ -1290,6 +1290,14 @@ impl BgpServer {
             return;
         };
 
+        // A [::] listener reports IPv4 peers as v4-mapped. Match them against
+        // IPv4 peer configs unless the v4-mapped form is configured.
+        let peer_ip = if self.should_accept_peer(peer_ip) {
+            peer_ip
+        } else {
+            peer_ip.to_canonical()
+        };
+
         info!(%peer_ip, "new peer connection");
 
         if !self.should_accept_peer(peer_ip) {

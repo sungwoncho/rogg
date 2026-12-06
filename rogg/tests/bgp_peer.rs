@@ -1043,6 +1043,72 @@ async fn test_ipv6_peering() {
     poll_peer_stats(&server2, "::1", expected).await;
 }
 
+// A dual-stack listener ([::]) must match IPv4-configured peers, and a
+// listen-addr of another family than the peer must still dial it.
+#[tokio::test]
+async fn test_dual_stack_listen_addr() {
+    // (name, passive listen-addr, dialer listen-addr, peer address)
+    let cases = [
+        (
+            "v4 peer, [::] listener",
+            "[::]:0",
+            "127.0.0.1:0",
+            "127.0.0.1",
+        ),
+        ("v6 peer, v4 listen-addr", "[::1]:0", "127.0.0.1:0", "::1"),
+    ];
+    for (name, passive_listen, dialer_listen, peer_addr) in cases {
+        let passive = start_test_server(BgpConfig::new(
+            65001,
+            passive_listen,
+            Ipv4Addr::new(1, 1, 1, 1),
+            3,
+        ))
+        .await;
+        let dialer = start_test_server(BgpConfig::new(
+            65001,
+            dialer_listen,
+            Ipv4Addr::new(2, 2, 2, 2),
+            3,
+        ))
+        .await;
+
+        passive
+            .client
+            .add_peer(
+                peer_addr.to_string(),
+                Some(SessionConfig {
+                    passive_mode: Some(true),
+                    ..Default::default()
+                }),
+            )
+            .await
+            .unwrap();
+        dialer
+            .client
+            .add_peer(
+                peer_addr.to_string(),
+                Some(SessionConfig {
+                    port: Some(passive.bgp_port as u32),
+                    ..Default::default()
+                }),
+            )
+            .await
+            .unwrap();
+
+        poll_until(
+            || async {
+                let peers = dialer.client.get_peers().await.unwrap_or_default();
+                peers
+                    .iter()
+                    .any(|peer| peer.state == BgpState::Established as i32)
+            },
+            &format!("Timeout waiting for peering: {name}"),
+        )
+        .await;
+    }
+}
+
 // Table-driven test for soft reset combinations
 #[tokio::test]
 async fn test_reset_peer_soft() {
