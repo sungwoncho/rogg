@@ -31,6 +31,16 @@ use tokio::io::AsyncWriteExt;
 const ROUTE_FLUSH_WATERMARK: usize = 1000;
 
 impl Peer {
+    /// RFC 4271 9.2.1.1: whether an UPDATE may go out now. Queued UPDATEs go
+    /// first, so a new one never overtakes them.
+    fn can_send_update_now(&self) -> bool {
+        self.pending_updates.is_empty()
+            && (self.mrai_interval.is_zero()
+                || self
+                    .last_update_sent
+                    .is_none_or(|t| t.elapsed() >= self.mrai_interval))
+    }
+
     /// Handle Established state transitions.
     pub(super) async fn handle_established_transitions(
         &mut self,
@@ -192,10 +202,7 @@ impl Peer {
                     match msg {
                         PeerOp::SendUpdate(update_bytes) => {
                             // RFC 4271 9.2.1.1: MRAI rate limiting
-                            let can_send = self.mrai_interval.is_zero() ||
-                                self.last_update_sent.is_none_or(|t| t.elapsed() >= self.mrai_interval);
-
-                            if can_send {
+                            if self.can_send_update_now() {
                                 // Send immediately
                                 if let Err(e) = self.send_update(update_bytes).await {
                                     error!(peer_ip = %peer_ip, error = %e, "failed to send UPDATE");
@@ -727,6 +734,32 @@ mod tests {
             peer.statistics.notification_sent, 1,
             "NOTIFICATION should be sent"
         );
+    }
+
+    #[tokio::test]
+    async fn test_can_send_update_now() {
+        let long_ago = Instant::now() - Duration::from_secs(60);
+        // (mrai secs, last sent, queued updates, expected)
+        let cases = [
+            (0, None, 0, true),
+            (5, None, 0, true),
+            (5, Some(Instant::now()), 0, false),
+            (5, Some(long_ago), 0, true),
+            // Interval elapsed but older UPDATEs still queued: must not overtake.
+            (5, Some(long_ago), 1, false),
+            (0, None, 1, false),
+        ];
+        for (secs, last_sent, queued, expected) in cases {
+            let mut peer = create_test_peer_with_state(BgpState::Established).await;
+            peer.mrai_interval = Duration::from_secs(secs);
+            peer.last_update_sent = last_sent;
+            peer.pending_updates = vec![vec![0u8]; queued];
+            assert_eq!(
+                peer.can_send_update_now(),
+                expected,
+                "mrai={secs} last_sent={last_sent:?} queued={queued}"
+            );
+        }
     }
 
     #[tokio::test]
