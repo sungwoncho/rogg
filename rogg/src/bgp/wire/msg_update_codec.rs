@@ -359,7 +359,12 @@ fn try_read_as_path(bytes: &[u8], asn_size: usize) -> Result<AsPath, ParserError
                 4 => segment.u32(),
                 _ => segment.u16().map(u32::from),
             };
-            asn_list.push(asn.map_err(|_| malformed_as_path())?);
+            let asn = asn.map_err(|_| malformed_as_path())?;
+            // RFC 7607: AS 0 in AS_PATH or AS4_PATH is malformed
+            if asn == 0 {
+                return Err(malformed_as_path());
+            }
+            asn_list.push(asn);
         }
 
         segments.push(AsPathSegment {
@@ -435,7 +440,12 @@ pub(super) fn read_attr_as4_aggregator(bytes: &[u8]) -> Result<Aggregator, Parse
         return Err(optional_attribute_error());
     }
 
-    read_attr_aggregator(bytes).map_err(|_| optional_attribute_error())
+    let aggregator = read_attr_aggregator(bytes).map_err(|_| optional_attribute_error())?;
+    // RFC 7607: AS 0 in AS4_AGGREGATOR is malformed
+    if aggregator.asn == 0 {
+        return Err(optional_attribute_error());
+    }
+    Ok(aggregator)
 }
 
 /// Check if a segment type is a confederation segment
@@ -791,8 +801,9 @@ fn parse_attr_value(
         }
         AttrType::AtomicAggregate => PathAttrValue::AtomicAggregate,
         AttrType::Aggregator => match read_attr_aggregator(attr_data) {
-            Ok(aggregator) => PathAttrValue::Aggregator(aggregator),
-            Err(_) => {
+            // RFC 7607: AS 0 in AGGREGATOR is malformed (attribute discard)
+            Ok(aggregator) if aggregator.asn != 0 => PathAttrValue::Aggregator(aggregator),
+            Ok(_) | Err(_) => {
                 warn!("malformed AGGREGATOR per RFC 7606");
                 return None;
             }
@@ -1988,6 +1999,49 @@ mod tests {
             }
         );
         assert_eq!(offset, 9);
+    }
+
+    #[test]
+    fn test_read_path_attribute_aggregator_as_zero() {
+        // RFC 7607: AS 0 in AGGREGATOR -> attribute-discard
+        let input: &[u8] = &[
+            PathAttrFlag::OPTIONAL | PathAttrFlag::TRANSITIVE,
+            AttrType::Aggregator as u8,
+            0x08,
+            0x00,
+            0x00,
+            0x00,
+            0x00,
+            0x0a,
+            0x0b,
+            0x0c,
+            0x0d,
+        ];
+        let (result, offset) = read_path_attribute(input, DEFAULT_FORMAT).unwrap();
+        assert!(matches!(
+            result,
+            PathAttrResult::Malformed(PathAttrError::Discard)
+        ));
+        assert_eq!(offset, 11);
+    }
+
+    #[test]
+    fn test_read_as_path_as_zero() {
+        // RFC 7607: AS 0 in AS_PATH -> malformed (treat-as-withdraw)
+        let bytes = [2, 3, 0, 1, 0, 0, 0, 2];
+        assert!(read_attr_as_path(&bytes, false).is_err());
+        let bytes = [2, 1, 0, 0, 0, 0];
+        assert!(read_attr_as_path(&bytes, true).is_err());
+        let bytes = [2, 1, 0, 0, 0, 0];
+        assert!(read_attr_as4_path(&bytes).is_err());
+        let bytes = [2, 1, 0, 0, 0, 1];
+        assert!(read_attr_as_path(&bytes, true).is_ok());
+    }
+
+    #[test]
+    fn test_read_as4_aggregator_as_zero() {
+        let bytes = [0, 0, 0, 0, 10, 11, 12, 13];
+        assert!(read_attr_as4_aggregator(&bytes).is_err());
     }
 
     #[test]
