@@ -52,7 +52,7 @@ use bgpgg::grpc::proto_community::{internal_to_proto_large_community, u64_to_pro
 use bgpgg::grpc::{BgpClient, BgpGrpcService};
 #[cfg(any(target_os = "linux", target_os = "freebsd"))]
 use bgpgg::net::apply_gtsm;
-use bgpgg::server::BgpServer;
+use bgpgg::server::{BgpServer, ShutdownHandle};
 use conf::bgp::BgpConfig;
 use conf::testutil::TempDir;
 use std::fs;
@@ -96,6 +96,8 @@ pub struct TestServer {
     pub asn: u32,
     pub address: std::net::IpAddr, // IP address the server is bound to (no port)
     pub config: BgpConfig,
+    /// Asks the server to send Cease to its peers, as on SIGTERM.
+    pub shutdown: ShutdownHandle,
     /// Captures every metric this server emits.
     pub metrics: CaptureSink,
     runtime: Option<tokio::runtime::Runtime>,
@@ -618,6 +620,7 @@ pub async fn start_test_server(mut config: BgpConfig) -> TestServer {
     // pre-write input. They diverge whenever the grammar can't round-trip
     // a field; tests should see what the daemon sees.
     let loaded_config = server.config.clone();
+    let shutdown = server.shutdown_handle();
     let grpc_service = BgpGrpcService::new(server.mgmt_tx.clone());
 
     // Each server gets its own runtime to simulate a separate process. Worker
@@ -689,6 +692,7 @@ pub async fn start_test_server(mut config: BgpConfig) -> TestServer {
         asn,
         address: bind_ip,
         config: loaded_config,
+        shutdown,
         metrics,
         runtime: Some(runtime),
         config_dir,

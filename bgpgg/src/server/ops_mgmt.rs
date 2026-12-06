@@ -17,9 +17,10 @@ use super::{
     AdminState, BgpServer, BmpOp, BmpPeerStats, GetPeerResponse, GetPeersResponse, PeerInfo,
     PolicyDirection, ResetType,
 };
+use crate::bgp::msg_notification::CeaseSubcode;
 use crate::bgp::msg_route_refresh::RouteRefreshSubtype;
 use crate::bgp::multiprotocol::{Afi, AfiSafi, Safi};
-use crate::log::info;
+use crate::log::{info, warn};
 use crate::net::IpNetwork;
 use crate::peer::PeerOp;
 use crate::policy::sets::{
@@ -39,7 +40,11 @@ use regex::Regex;
 use std::net::{IpAddr, SocketAddr};
 use std::str::FromStr;
 use std::sync::Arc;
+use std::time::Duration;
 use tokio::sync::{mpsc, oneshot};
+use tokio::time::{timeout_at, Instant};
+
+const SHUTDOWN_WAIT: Duration = Duration::from_secs(2);
 
 use crate::grpc::proto::RibType;
 use crate::rpki::manager::{RpkiCacheState, RpkiOp};
@@ -75,6 +80,11 @@ pub enum MgmtOp {
     EnablePeer {
         addr: String,
         response: oneshot::Sender<Result<(), String>>,
+    },
+    /// Send Cease / Administrative Shutdown to every peer and wait for the
+    /// peer tasks to exit. Used on daemon termination.
+    Shutdown {
+        response: oneshot::Sender<()>,
     },
     ResetPeer {
         addr: String,
@@ -247,6 +257,10 @@ impl BgpServer {
             }
             MgmtOp::EnablePeer { addr, response } => {
                 self.handle_enable_peer(addr, response);
+            }
+            MgmtOp::Shutdown { response } => {
+                self.handle_shutdown().await;
+                let _ = response.send(());
             }
             MgmtOp::ResetPeer {
                 addr,
@@ -602,6 +616,22 @@ impl BgpServer {
         self.remove_peer_routes(peer_ip).await;
 
         let _ = response.send(Ok(()));
+    }
+
+    async fn handle_shutdown(&mut self) {
+        for entry in self.peers.values() {
+            let _ = entry
+                .peer_tx
+                .send(PeerOp::Shutdown(CeaseSubcode::AdministrativeShutdown));
+        }
+
+        // A peer task drops its receiver once the NOTIFICATION is written.
+        let deadline = Instant::now() + SHUTDOWN_WAIT;
+        for (peer_ip, entry) in &self.peers {
+            if timeout_at(deadline, entry.peer_tx.closed()).await.is_err() {
+                warn!(%peer_ip, "timed out waiting for peer to send Cease");
+            }
+        }
     }
 
     fn handle_enable_peer(&mut self, addr: String, response: oneshot::Sender<Result<(), String>>) {

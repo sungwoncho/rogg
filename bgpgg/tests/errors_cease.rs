@@ -396,3 +396,17 @@ async fn test_disable_peer_sends_admin_shutdown() {
         &BgpError::Cease(CeaseSubcode::AdministrativeShutdown)
     );
 }
+
+#[tokio::test]
+async fn test_daemon_shutdown_sends_cease() {
+    let (server, mut peer) = setup_server_and_fake_peer().await;
+    poll_peers(&server, vec![peer.to_peer(BgpState::Established)]).await;
+
+    server.shutdown.cease_peers().await;
+
+    let notif = peer.read_notification().await;
+    assert_eq!(
+        notif.error(),
+        &BgpError::Cease(CeaseSubcode::AdministrativeShutdown)
+    );
+}

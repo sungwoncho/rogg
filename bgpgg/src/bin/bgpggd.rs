@@ -107,33 +107,51 @@ async fn run(args: Args, server: BgpServer) -> Result<(), Box<dyn std::error::Er
         "BGP daemon starting"
     );
 
+    let shutdown = server.shutdown_handle();
     let grpc_service = BgpGrpcService::new(server.mgmt_tx.clone());
 
     let mut sigterm = signal(SignalKind::terminate())?;
     let mut sigint = signal(SignalKind::interrupt())?;
 
-    tokio::select! {
-        result = server.run() => {
+    let server_task = server.run();
+    let grpc_task = tonic::transport::Server::builder()
+        .add_service(BgpServiceServer::new(grpc_service))
+        .serve_with_incoming(TcpListenerStream::new(grpc_listener));
+    tokio::pin!(server_task, grpc_task);
+
+    let signalled = tokio::select! {
+        result = &mut server_task => {
             if let Err(e) = result {
                 error!(error = %e, "BGP server error");
             }
+            false
         },
 
-        result = tonic::transport::Server::builder()
-            .add_service(BgpServiceServer::new(grpc_service))
-            .serve_with_incoming(TcpListenerStream::new(grpc_listener)) => {
+        result = &mut grpc_task => {
             if let Err(e) = result {
                 error!(error = %e, "gRPC server error");
             }
+            false
         },
 
         _ = sigterm.recv() => {
             info!("received SIGTERM; shutting down");
+            true
         },
 
         _ = sigint.recv() => {
             info!("received SIGINT; shutting down");
+            true
         },
+    };
+
+    // Keep the server running while peers get their Cease (RFC 4486 Section 4),
+    // so GR helpers drop our routes instead of waiting out the restart time.
+    if signalled {
+        tokio::select! {
+            _ = shutdown.cease_peers() => {},
+            _ = &mut server_task => {},
+        }
     }
 
     conf_fs::remove_status(&runtime_dir, DaemonKind::Bgp);

@@ -362,6 +362,28 @@ pub struct BmpPeerIdentity {
     pub use_4byte_asn: bool,
 }
 
+/// Lets the daemon binary ask a running server to say goodbye to its peers.
+#[derive(Clone)]
+pub struct ShutdownHandle {
+    mgmt_tx: mpsc::Sender<MgmtOp>,
+}
+
+impl ShutdownHandle {
+    /// Send Cease / Administrative Shutdown to every peer and wait for the
+    /// NOTIFICATIONs to be written (bounded).
+    pub async fn cease_peers(&self) {
+        let (response, done) = oneshot::channel();
+        if self
+            .mgmt_tx
+            .send(MgmtOp::Shutdown { response })
+            .await
+            .is_ok()
+        {
+            let _ = done.await;
+        }
+    }
+}
+
 /// Peer configuration and state stored in server's HashMap.
 /// The peer IP is the HashMap key.
 ///
@@ -653,6 +675,12 @@ impl BgpServer {
                     error!(peer = %addr, error = %e, "failed to set TCP MD5 on listener");
                 }
             }
+        }
+    }
+
+    pub fn shutdown_handle(&self) -> ShutdownHandle {
+        ShutdownHandle {
+            mgmt_tx: self.mgmt_tx.clone(),
         }
     }
 
