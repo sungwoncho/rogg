@@ -21,8 +21,8 @@ use bgpgg::bgp::community;
 use bgpgg::bgp::msg_notification::{BgpError, OpenMessageError};
 use bgpgg::bgp::msg_update_types::AS_TRANS;
 use bgpgg::grpc::proto::{
-    AdminState, Afi, BgpState, GracefulRestartConfig, ListRoutesRequest, Origin, Peer, ResetType,
-    Safi, SessionConfig,
+    remove_route_request, AdminState, Afi, BgpState, GracefulRestartConfig, ListRoutesRequest,
+    Origin, Peer, RemoveRouteRequest, ResetType, Safi, SessionConfig,
 };
 use conf::bgp::BgpConfig;
 use std::net::Ipv4Addr;
@@ -913,6 +913,76 @@ async fn test_mrai_rate_limiting() {
         )
         .await;
     }
+}
+
+/// UPDATEs queued by MRAI must not outlive the session (RFC 4271 9.2.1.1, 8.2.2)
+#[tokio::test]
+async fn test_mrai_queue_cleared_on_session_reset() {
+    let (server1, server2) = setup_two_peered_servers(PeerConfig {
+        min_route_advertisement_interval_secs: Some(30),
+        ..Default::default()
+    })
+    .await;
+    let peer_addr = server2.address.to_string();
+
+    // First UPDATE goes out at once and starts the MRAI window, the second is queued.
+    for prefix in ["10.1.0.0/24", "10.2.0.0/24"] {
+        announce_route(
+            &server1,
+            RouteParams::Ip(Box::new(IpRouteParams {
+                prefix: prefix.to_string(),
+                next_hop: "192.168.1.1".to_string(),
+                ..Default::default()
+            })),
+        )
+        .await;
+    }
+    poll_route_exists(
+        &server2,
+        expected_route("10.1.0.0/24", PathParams::from_peer(&server1)),
+    )
+    .await;
+
+    server1
+        .client
+        .disable_peer(peer_addr.clone())
+        .await
+        .unwrap();
+    poll_peer_state(&server1, BgpState::Idle).await;
+
+    server1
+        .client
+        .remove_route(RemoveRouteRequest {
+            key: Some(remove_route_request::Key::Prefix("10.2.0.0/24".to_string())),
+        })
+        .await
+        .unwrap();
+
+    server1.client.enable_peer(peer_addr).await.unwrap();
+    poll_peer_state(&server1, BgpState::Established).await;
+
+    // The new session gets only the current table, and the stale queued UPDATE
+    // must not show up once the old MRAI window would have expired.
+    poll_rib(&[(
+        &server2,
+        vec![expected_route(
+            "10.1.0.0/24",
+            PathParams::from_peer(&server1),
+        )],
+    )])
+    .await;
+    poll_while(
+        || async {
+            server2
+                .client
+                .list_routes(ListRoutesRequest::default())
+                .await
+                .is_ok_and(|r| r.len() == 1)
+        },
+        std::time::Duration::from_secs(5),
+        "stale queued UPDATE was sent on the new session",
+    )
+    .await;
 }
 
 #[tokio::test]

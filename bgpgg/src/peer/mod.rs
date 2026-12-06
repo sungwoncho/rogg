@@ -735,6 +735,11 @@ impl Peer {
         self.conn_pending = None;
         self.conn_dialed = false;
         self.established_at = None;
+        // RFC 4271 9.2.1.1: MRAI state belongs to the session. Queued UPDATEs
+        // would otherwise be sent on the next session after their routes may
+        // have been withdrawn.
+        self.pending_updates.clear();
+        self.last_update_sent = None;
         self.fsm.timers.stop_hold_timer();
         self.fsm.timers.stop_keepalive_timer();
         self.fsm.timers.stop_delay_open_timer();
