@@ -30,7 +30,7 @@ use crate::bgp::peer::BgpState;
 use crate::bgp::peer::{LocalConfig, Peer, PeerCapabilities, PeerOp, PeerStatistics};
 use crate::bgp::policy::{AfiSafiPolicies, Policy, PolicyContext};
 use crate::bgp::rpki::manager::{RpkiOp, RtrCacheConfig, RtrManager, RtrTransport, SshTransport};
-use crate::bgp::rpki::vrp::VrpTable;
+use crate::bgp::rpki::vrp::{RpkiValidation, VrpTable};
 use crate::bgp::table::rib_loc::LocRibConfig;
 use crate::bgp::table::{PathAttrs, Rib, RouteKey};
 use crate::bgp::types::PeerDownReason;
@@ -55,7 +55,7 @@ use crate::net::remove_tcp_md5;
 use crate::net::set_ttl_max;
 use crate::net::{create_tcp_listener, resolve_interface_index, IpNetwork};
 use crate::telemetry::Telemetry;
-use ops::ServerOp;
+use ops::{validate_origin, ServerOp};
 use ops_mgmt::MgmtOp;
 use std::collections::{HashMap, HashSet};
 use std::hash::Hash;
@@ -1147,8 +1147,15 @@ impl BgpServer {
     }
 
     fn init_configured_originate_routes(&mut self) {
+        let local_asn = self.config.asn;
         for (key, attrs) in originated_routes(&self.config) {
-            match self.rib.add_local_route(key.clone(), attrs) {
+            let vrp_table = &self.vrp_table;
+            match self
+                .rib
+                .add_local_route(key.clone(), attrs, |path| match &key {
+                    RouteKey::Prefix(prefix) => validate_origin(vrp_table, local_asn, prefix, path),
+                    RouteKey::LinkState(_) => RpkiValidation::NotFound,
+                }) {
                 Ok(_) => info!(?key, "originated static route"),
                 Err(err) => warn!(?key, ?err, "loc-rib rejected static originate entry"),
             }
@@ -1172,11 +1179,18 @@ impl BgpServer {
             info!(?key, "withdrew configured originate");
         }
 
+        let local_asn = self.config.asn;
         for (key, attrs) in new_routes {
             if old_routes.get(&key) == Some(&attrs) {
                 continue;
             }
-            match self.rib.add_local_route(key.clone(), attrs) {
+            let vrp_table = &self.vrp_table;
+            match self
+                .rib
+                .add_local_route(key.clone(), attrs, |path| match &key {
+                    RouteKey::Prefix(prefix) => validate_origin(vrp_table, local_asn, prefix, path),
+                    RouteKey::LinkState(_) => RpkiValidation::NotFound,
+                }) {
                 Ok(delta) => {
                     self.propagate_routes(delta).await;
                     info!(?key, "originated configured route");
@@ -1411,7 +1425,9 @@ mod tests {
         let next_hop = NextHopAddr::Ipv4(Ipv4Addr::new(1, 1, 1, 1));
         let delta = server
             .rib
-            .add_local_route(RouteKey::Prefix(prefix), PathAttrs::local(next_hop))
+            .add_local_route(RouteKey::Prefix(prefix), PathAttrs::local(next_hop), |_| {
+                RpkiValidation::NotFound
+            })
             .unwrap();
         server.propagate_routes(delta).await;
     }

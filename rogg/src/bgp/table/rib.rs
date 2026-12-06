@@ -13,11 +13,13 @@
 // limitations under the License.
 
 use crate::bgp::peer::PendingRoute;
+use crate::bgp::rpki::vrp::RpkiValidation;
 use crate::bgp::table::rib_in::AdjRibIn;
 use crate::bgp::table::rib_loc::{LocRib, LocRibConfig, LocRibError, RouteDelta};
 use crate::bgp::table::rib_out::AdjRibOut;
 use crate::bgp::table::{Path, PathAttrs, Route, RouteKey, RoutePath};
 use crate::bgp::wire::multiprotocol::AfiSafi;
+use crate::net::IpNetwork;
 use std::collections::{HashMap, HashSet};
 use std::net::IpAddr;
 use std::sync::Arc;
@@ -72,13 +74,23 @@ impl Rib {
         self.adj_rib_out.remove(&peer_ip);
     }
 
-    /// Add a locally originated route.
+    /// Add a locally originated route. `validate` stamps its RPKI state.
     pub fn add_local_route(
         &mut self,
         key: RouteKey,
         attrs: PathAttrs,
+        validate: impl FnOnce(&Path) -> RpkiValidation,
     ) -> Result<RouteDelta, LocRibError> {
-        self.loc_rib.add_local_route(key, attrs)
+        self.loc_rib.add_local_route(key, attrs, validate)
+    }
+
+    /// Re-validate the local paths of `prefixes` after a VRP change.
+    pub fn revalidate_local_paths(
+        &mut self,
+        prefixes: &HashSet<IpNetwork>,
+        validate: impl Fn(&IpNetwork, &Path) -> RpkiValidation,
+    ) -> RouteDelta {
+        self.loc_rib.revalidate_local_paths(prefixes, validate)
     }
 
     /// Remove a locally originated route.
