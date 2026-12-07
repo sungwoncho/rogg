@@ -128,7 +128,8 @@ A dual-stack listener (`[::]`) reports an IPv4 session's address as
 
 With `damp_peer_oscillations`, the idle hold time grows on each consecutive
 down: `base * 2^count`, with the exponent capped at 6 and the result capped
-at 120s (`MAX_IDLE_HOLD_TIME`). Downs caused by collision resolution don't
+at 120s (`MAX_IDLE_HOLD_TIME`), or at the base when the base is larger, so
+damping never shortens the configured value. Downs caused by collision resolution don't
 count. See `get_idle_hold_time` in `peer/mod.rs`.
 
 ### Passive mode
