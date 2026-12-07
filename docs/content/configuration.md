@@ -90,6 +90,8 @@ peer 192.168.1.1 {
 
 The block header is the peer's IP address (IPv4 or IPv6). Use `interface <name>` together with an IPv6 link-local address to peer over an unnumbered link.
 
+Only the keys below are allowed in a peer block. Server settings such as `hold-time` are rejected there.
+
 | Key | Value | Description |
 |---|---|---|
 | `remote-as` | ASN | Required. Peer ASN. |
