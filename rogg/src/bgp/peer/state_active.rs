@@ -34,28 +34,36 @@ impl Peer {
             // DelayOpen or transition to OpenSent
             self.connection_ready().await;
         } else {
-            let retry_time = Duration::from_secs(self.connect_retry_secs);
-
-            tokio::select! {
-                _ = tokio::time::sleep(retry_time) => {
-                    debug!(peer_ip = %self.addr, "ConnectRetryTimer expired in Active");
-                    self.try_process_event(&FsmEvent::ConnectRetryTimerExpires).await;
-                }
-                op = self.peer_rx.recv() => {
-                    match op {
-                        Some(PeerOp::ManualStop) => {
-                            self.try_process_event(&FsmEvent::ManualStop).await;
+            let retry = tokio::time::sleep(Duration::from_secs(self.connect_retry_secs));
+            tokio::pin!(retry);
+            loop {
+                tokio::select! {
+                    _ = &mut retry => {
+                        debug!(peer_ip = %self.addr, "ConnectRetryTimer expired in Active");
+                        self.try_process_event(&FsmEvent::ConnectRetryTimerExpires).await;
+                    }
+                    op = self.peer_rx.recv() => {
+                        match op {
+                            Some(PeerOp::GetStatistics(response)) => {
+                                // Answer without restarting the ConnectRetryTimer.
+                                let _ = response.send(self.statistics.clone());
+                                continue;
+                            }
+                            Some(PeerOp::ManualStop) => {
+                                self.try_process_event(&FsmEvent::ManualStop).await;
+                            }
+                            Some(PeerOp::TcpConnectionAccepted { tcp_tx, tcp_rx }) => {
+                                self.on_conn_accepted(tcp_tx, tcp_rx).await;
+                            }
+                            Some(PeerOp::Shutdown(subcode)) => {
+                                return self.shutdown_before_open(subcode).await;
+                            }
+                            None => return true,
+                            _ => {}
                         }
-                        Some(PeerOp::TcpConnectionAccepted { tcp_tx, tcp_rx }) => {
-                            self.on_conn_accepted(tcp_tx, tcp_rx).await;
-                        }
-                        Some(PeerOp::Shutdown(subcode)) => {
-                            return self.shutdown_before_open(subcode).await;
-                        }
-                        None => return true,
-                        _ => {}
                     }
                 }
+                break;
             }
         }
         false
@@ -92,6 +100,9 @@ impl Peer {
                     }
                     Some(PeerOp::TcpConnectionAccepted { tcp_tx, tcp_rx }) => {
                         self.on_conn_accepted(tcp_tx, tcp_rx).await;
+                    }
+                    Some(PeerOp::GetStatistics(response)) => {
+                        let _ = response.send(self.statistics.clone());
                     }
                     Some(PeerOp::Shutdown(subcode)) => {
                         return self.shutdown_before_open(subcode).await;
