@@ -422,3 +422,93 @@ async fn test_update_before_borr_marked_stale() {
         "10.0.1.0/24 should survive EoRR"
     );
 }
+
+
+/// Handshake a FakePeer with Enhanced Route Refresh and GR for IPv4 Unicast.
+async fn connect_enhanced_rr_gr(server: &TestServer, restarting: bool) -> FakePeer {
+    FakePeer::connect_and_handshake(
+        Some("127.0.0.2"),
+        server,
+        65002,
+        Ipv4Addr::new(2, 2, 2, 2),
+        Some(vec![
+            build_multiprotocol_capability_ipv4_unicast(),
+            vec![2, 0],
+            build_enhanced_route_refresh_capability(),
+            build_capability_4byte_asn(65002),
+            build_gr_capability(120, restarting),
+        ]),
+    )
+    .await
+}
+
+/// RFC 7313 Section 4: with GR negotiated, BoRR/EoRR received before
+/// End-of-RIB are ignored, so an EoRR inside the GR window must not purge
+/// GR-stale routes. They are swept at End-of-RIB instead.
+#[tokio::test]
+async fn test_eorr_before_eor_keeps_gr_stale_routes() {
+    for send_borr in [false, true] {
+        let mut config = test_config(65001, 1);
+        config
+            .insert_peer(ConfPeerConfig {
+                address: "127.0.0.2".to_string(),
+                passive_mode: true,
+                idle_hold_time_secs: Some(0),
+                ..Default::default()
+            })
+            .unwrap();
+        let server = start_test_server(config).await;
+        let mut fake = connect_enhanced_rr_gr(&server, false).await;
+        poll_peer_established(&server, "127.0.0.2").await;
+        apply_permit_all(&server, "127.0.0.2").await;
+
+        for third in 1..=3 {
+            let prefix = format!("10.0.{third}.0/24");
+            fake_announce_prefix(&server, &mut fake, &[24, 10, 0, third], &prefix).await;
+        }
+
+        // Drop TCP without NOTIFICATION: routes are kept as GR-stale.
+        drop(fake.stream.take());
+        poll_peer_not_established(&server, "127.0.0.2").await;
+
+        let mut fake = connect_enhanced_rr_gr(&server, true).await;
+        poll_peer_established(&server, "127.0.0.2").await;
+
+        if send_borr {
+            fake.send_raw(&build_raw_route_refresh(1, 1, 1)).await;
+        }
+        let update = build_raw_update(
+            &[],
+            &[
+                &attr_origin_igp(),
+                &attr_as_path_empty(),
+                &attr_next_hop(fake.address.parse().unwrap()),
+                &attr_local_pref(100),
+            ],
+            &[24, 10, 0, 1],
+            None,
+        );
+        fake.send_raw(&update).await;
+        fake.send_raw(&build_raw_route_refresh(1, 2, 1)).await;
+
+        poll_while(
+            || async {
+                has_route(&server, "10.0.2.0/24").await && has_route(&server, "10.0.3.0/24").await
+            },
+            Duration::from_secs(2),
+            &format!("EoRR before EoR purged GR-stale routes (BoRR sent: {send_borr})"),
+        )
+        .await;
+
+        // End-of-RIB sweeps the routes that were not re-sent.
+        fake.send_raw(&build_raw_update(&[], &[], &[], None)).await;
+        poll_until(
+            || async {
+                !has_route(&server, "10.0.2.0/24").await && !has_route(&server, "10.0.3.0/24").await
+            },
+            "Timeout waiting for End-of-RIB to sweep GR-stale routes",
+        )
+        .await;
+        assert!(has_route(&server, "10.0.1.0/24").await);
+    }
+}
