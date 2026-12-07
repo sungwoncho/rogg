@@ -58,6 +58,14 @@ fn defined_set_type(set: &DefinedSetConfig) -> DefinedSetType {
     }
 }
 
+/// Replace the entry with the same name, or append.
+fn upsert<T>(entries: &mut Vec<T>, entry: T, name: impl Fn(&T) -> &String) {
+    match entries.iter_mut().find(|e| name(e) == name(&entry)) {
+        Some(existing) => *existing = entry,
+        None => entries.push(entry),
+    }
+}
+
 // Management operations that can be sent to the BGP server
 pub enum MgmtOp {
     AddPeer {
@@ -131,6 +139,7 @@ pub enum MgmtOp {
     // Policy Management
     AddDefinedSet {
         set: DefinedSetConfig,
+        replace: bool,
         response: oneshot::Sender<Result<(), Error>>,
     },
     RemoveDefinedSet {
@@ -319,8 +328,12 @@ impl BgpServer {
             MgmtOp::GetBmpServers { response } => {
                 self.handle_get_bmp_servers(response);
             }
-            MgmtOp::AddDefinedSet { set, response } => {
-                self.handle_add_defined_set(set, response);
+            MgmtOp::AddDefinedSet {
+                set,
+                replace,
+                response,
+            } => {
+                self.handle_add_defined_set(set, replace, response);
             }
             MgmtOp::RemoveDefinedSet {
                 set_type,
@@ -1145,6 +1158,7 @@ impl BgpServer {
     fn handle_add_defined_set(
         &mut self,
         set: DefinedSetConfig,
+        replace: bool,
         response: oneshot::Sender<Result<(), Error>>,
     ) {
         let _lock = match self.shared_config_lock() {
@@ -1157,8 +1171,9 @@ impl BgpServer {
         // Clone current defined sets (clone-on-write pattern)
         let mut new_sets = (*self.policy_ctx.defined_sets).clone();
 
-        // Fail if set already exists
-        if new_sets.contains(defined_set_type(&set), set.name()) {
+        let set_type = defined_set_type(&set);
+        let exists = new_sets.contains(set_type, set.name());
+        if exists && !replace {
             let _ = response.send(Err(Error::AlreadyExists(format!(
                 "defined set '{}' already exists",
                 set.name()
@@ -1304,24 +1319,71 @@ impl BgpServer {
             }
         }
 
+        // Policies hold compiled copies of the sets they use: rebuild them.
+        let mut rebuilt = Vec::new();
+        if exists {
+            for policy_def in &self.config.policy_definitions {
+                let uses_set = self
+                    .policy_ctx
+                    .policies
+                    .get(&policy_def.name)
+                    .is_some_and(|policy| self.policy_references_set(policy, set_type, set.name()));
+                if !uses_set {
+                    continue;
+                }
+                match Policy::from_config(policy_def, &new_sets) {
+                    Ok(policy) => rebuilt.push(Arc::new(policy)),
+                    Err(e) => {
+                        let _ = response.send(Err(Error::InvalidArgument(format!(
+                            "failed to rebuild policy '{}': {}",
+                            policy_def.name, e
+                        ))));
+                        return;
+                    }
+                }
+            }
+        }
+
         // Replace the Arc (atomic update)
         self.policy_ctx.defined_sets = Arc::new(new_sets);
+        for policy in rebuilt {
+            self.replace_assigned_policy(&policy);
+            self.policy_ctx.policies.insert(policy.name.clone(), policy);
+        }
 
-        // Mirror to self.config so SaveConfig persists the addition.
+        // Mirror to self.config so SaveConfig persists the change.
+        let sets = &mut self.config.defined_sets;
         match set {
-            DefinedSetConfig::PrefixSet(c) => self.config.defined_sets.prefix_sets.push(c),
-            DefinedSetConfig::AsPathSet(c) => self.config.defined_sets.as_path_sets.push(c),
-            DefinedSetConfig::CommunitySet(c) => self.config.defined_sets.community_sets.push(c),
+            DefinedSetConfig::PrefixSet(c) => upsert(&mut sets.prefix_sets, c, |s| &s.name),
+            DefinedSetConfig::AsPathSet(c) => upsert(&mut sets.as_path_sets, c, |s| &s.name),
+            DefinedSetConfig::CommunitySet(c) => upsert(&mut sets.community_sets, c, |s| &s.name),
             DefinedSetConfig::ExtCommunitySet(c) => {
-                self.config.defined_sets.ext_community_sets.push(c)
+                upsert(&mut sets.ext_community_sets, c, |s| &s.name)
             }
-            DefinedSetConfig::NeighborSet(c) => self.config.defined_sets.neighbor_sets.push(c),
+            DefinedSetConfig::NeighborSet(c) => upsert(&mut sets.neighbor_sets, c, |s| &s.name),
             DefinedSetConfig::LargeCommunitySet(c) => {
-                self.config.defined_sets.large_community_sets.push(c)
+                upsert(&mut sets.large_community_sets, c, |s| &s.name)
             }
         }
 
         let _ = response.send(Ok(()));
+    }
+
+    /// Point peers that use a policy of this name at its new definition.
+    /// Routes already exchanged are re-evaluated on the next soft reset.
+    fn replace_assigned_policy(&mut self, policy: &Arc<Policy>) {
+        for peer in self.peers.values_mut() {
+            let assigned = peer
+                .import_policies
+                .values_mut()
+                .chain(peer.export_policies.values_mut())
+                .flatten();
+            for current in assigned {
+                if current.name == policy.name {
+                    *current = policy.clone();
+                }
+            }
+        }
     }
 
     fn handle_remove_defined_set(
