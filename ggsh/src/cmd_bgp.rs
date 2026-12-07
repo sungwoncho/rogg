@@ -20,6 +20,7 @@ use rogg::bgp::grpc::proto::{
     LsProtocolId, Path, RibType, Route, TunnelEncapSubTlv, TunnelEncapTlv,
 };
 use rogg::bgp::grpc::BgpClient;
+use rogg::bgp::wire::ext_community::format_color;
 use rogg::bgp::wire::tunnel_encap;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -570,9 +571,7 @@ fn format_extended_community(ext: &ExtendedCommunity) -> String {
         Some(extended_community::Community::LinkBandwidth(ec)) => {
             format!("lb:{}:{:.0}", ec.asn, ec.bandwidth)
         }
-        Some(extended_community::Community::Color(ec)) => {
-            format!("color:{}", ec.color)
-        }
+        Some(extended_community::Community::Color(ec)) => format_color(ec.flags as u16, ec.color),
         Some(extended_community::Community::Encapsulation(ec)) => {
             if ec.tunnel_type == u32::from(tunnel_encap::IP_IN_IP) {
                 format!("encap:ip-in-ip({})", ec.tunnel_type)
