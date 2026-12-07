@@ -125,10 +125,15 @@ fn build_optional_params(
         }
     }
 
-    // ADD-PATH (RFC 7911) if configured
-    let add_path_send = !matches!(config.add_path_send, AddPathSend::Disabled);
-    if let Some(mode) = AddPathMode::from_flags(add_path_send, config.add_path_receive) {
-        let entries: Vec<_> = afi_safis.iter().map(|afi_safi| (*afi_safi, mode)).collect();
+    // ADD-PATH (RFC 7911) for the families that send or receive multiple paths
+    let entries: Vec<_> = afi_safis
+        .iter()
+        .filter_map(|afi_safi| {
+            let send = config.effective_add_path_send(afi_safi) != AddPathSend::Disabled;
+            AddPathMode::from_flags(send, config.add_path_receive).map(|mode| (*afi_safi, mode))
+        })
+        .collect();
+    if !entries.is_empty() {
         caps.push(Capability::new_add_path(&entries));
     }
 
