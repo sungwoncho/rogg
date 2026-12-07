@@ -47,8 +47,8 @@ pub struct PeerMetricsSnapshot {
     pub adj_rib_in_families: Vec<(AfiSafi, usize)>,
     pub adj_rib_out_families: Vec<(AfiSafi, usize)>,
     /// Channel to the peer task, for counter fan-out outside the server
-    /// loop. Set for established sessions only.
-    pub peer_tx: Option<mpsc::UnboundedSender<PeerOp>>,
+    /// loop.
+    pub peer_tx: mpsc::UnboundedSender<PeerOp>,
 }
 
 impl BgpServer {
@@ -69,7 +69,7 @@ impl BgpServer {
                     adj_rib_out_total: peer.adj_rib_out.route_count(),
                     adj_rib_in_families: peer.adj_rib_in.family_counts().to_vec(),
                     adj_rib_out_families: peer.adj_rib_out.family_counts().to_vec(),
-                    peer_tx: peer.established_peer_tx().cloned(),
+                    peer_tx: peer.peer_tx.clone(),
                 }
             })
             .collect();
@@ -210,7 +210,7 @@ impl BgpServer {
 /// Cap on how long one collection waits for peer-task statistics replies.
 const STATS_FANOUT_TIMEOUT: Duration = Duration::from_secs(2);
 
-/// Fan out `PeerOp::GetStatistics` to every established peer. Requests are
+/// Fan out `PeerOp::GetStatistics` to every peer. Requests are
 /// all sent up front and replies awaited against one shared deadline, so a
 /// stuck peer task cannot stall the collection; its stats are omitted.
 pub(crate) async fn collect_peer_statistics(
@@ -218,11 +218,8 @@ pub(crate) async fn collect_peer_statistics(
 ) -> Vec<(IpAddr, PeerStatistics)> {
     let mut pending = Vec::new();
     for peer in peers {
-        let Some(peer_tx) = &peer.peer_tx else {
-            continue;
-        };
         let (stats_tx, stats_rx) = oneshot::channel();
-        if peer_tx.send(PeerOp::GetStatistics(stats_tx)).is_ok() {
+        if peer.peer_tx.send(PeerOp::GetStatistics(stats_tx)).is_ok() {
             pending.push((peer.peer_ip, stats_rx));
         }
     }
@@ -405,7 +402,7 @@ mod tests {
                 adj_rib_out_total: 0,
                 adj_rib_in_families: vec![],
                 adj_rib_out_families: vec![],
-                peer_tx: Some(peer_tx),
+                peer_tx,
             }],
         )
         .await;
