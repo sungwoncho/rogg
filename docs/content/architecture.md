@@ -220,7 +220,8 @@ Peer task --ServerOp--> Server --Arc<BmpOp> (broadcast)--> BMP task per collecto
   `BmpOp` is `PeerUp`, `PeerDown` or `RouteMonitoring`.
 - Each BMP task (`bmp/task.rs`) turns `BmpOp` into BMP messages, sends
   Initiation on start and Termination on shutdown, and sends Statistics
-  Reports if configured.
+  Reports if configured. Before a Statistics Report it flushes the queued
+  messages, so a collector gets a peer's PeerUp before its statistics.
 - Writes are batched: up to 100 messages or 100ms (`MAX_BATCH_SIZE`,
   `MAX_BATCH_TIME`), serialized into one `write_all()`.
 - `BmpDestination::TcpClient` reconnects with backoff: 1s, 2s, 4s, up to 30s.
