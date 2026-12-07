@@ -131,6 +131,15 @@ fn upsert_path_in_route<A: PathIdAllocator>(
     }
 }
 
+/// True if two paths differ at most in `stale`. Clearing `stale` on a re-sent
+/// route (GR, RFC 7313 refresh) copies the Arc while a best-path snapshot holds it.
+fn same_except_stale(a: &Path, b: &Path) -> bool {
+    a.local_path_id == b.local_path_id
+        && a.remote_path_id == b.remote_path_id
+        && a.rpki_state == b.rpki_state
+        && a.attrs == b.attrs
+}
+
 /// Remove paths matching a predicate from a route. Returns freed local_path_ids.
 fn remove_paths_from_route(route: &mut Route, should_remove: impl Fn(&Path) -> bool) -> Vec<u32> {
     let freed_path_ids: Vec<u32> = route
@@ -494,7 +503,7 @@ impl<A: PathIdAllocator> LocRib<A> {
     /// Returns true if the best path for a route key differs from the old snapshot.
     fn best_path_changed(&self, key: &RouteKey, old: Option<&Arc<Path>>) -> bool {
         match (old, self.get_best_path(key)) {
-            (Some(old), Some(new)) => !Arc::ptr_eq(old, new),
+            (Some(old), Some(new)) => !Arc::ptr_eq(old, new) && !same_except_stale(old, new),
             (None, None) => false,
             _ => true,
         }
