@@ -26,6 +26,7 @@ use crate::bgp::policy::sets::{
 };
 use crate::bgp::policy::{DefinedSetType, Policy};
 use crate::bgp::rib::{PathAttrs, Route, RouteKey};
+use crate::bgp::wire::msg_notification::CeaseSubcode;
 use crate::bgp::wire::msg_route_refresh::RouteRefreshSubtype;
 use crate::bgp::wire::multiprotocol::{Afi, AfiSafi, Safi};
 use crate::conf::bgp::{
@@ -586,7 +587,8 @@ impl BgpServer {
             return;
         }
 
-        self.shutdown_and_remove_peer(peer_ip).await;
+        self.shutdown_and_remove_peer(peer_ip, CeaseSubcode::PeerDeconfigured)
+            .await;
         self.config.remove_peer(peer_ip);
         let _ = response.send(Ok(()));
     }
