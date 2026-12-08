@@ -17,7 +17,9 @@ use super::{Peer, PeerError, PeerOp};
 use crate::bgp::log::{debug, error, info};
 use crate::bgp::metrics;
 use crate::bgp::types::PeerDownReason;
-use crate::bgp::wire::msg_notification::{BgpError, CeaseSubcode, NotificationMessage};
+use crate::bgp::wire::msg_notification::{
+    BgpError, CeaseSubcode, FsmErrorSubcode, NotificationMessage,
+};
 use crate::telemetry::Unit;
 use std::time::Duration;
 
@@ -182,7 +184,7 @@ impl Peer {
             | (BgpState::Idle, FsmEvent::BgpUpdateReceived) => {
                 let _ = self
                     .send_notification(NotificationMessage::new(
-                        BgpError::FiniteStateMachineError,
+                        BgpError::FiniteStateMachineError(FsmErrorSubcode::Unspecified),
                         vec![],
                     ))
                     .await;
