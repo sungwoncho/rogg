@@ -297,7 +297,7 @@ impl<A: PathIdAllocator> LocRib<A> {
         for pending_route in pending_routes {
             match pending_route {
                 PendingRoute::Withdraw((key, remote_path_id)) => {
-                    info!(route_key = ?key, peer_ip = %peer_ip, "withdrawing route from Loc-RIB");
+                    debug!(route_key = ?key, peer_ip = %peer_ip, "withdrawing route from Loc-RIB");
                     self.remove_peer_path(key, peer_ip, *remote_path_id);
                 }
                 PendingRoute::Announce(RoutePath {
@@ -307,7 +307,7 @@ impl<A: PathIdAllocator> LocRib<A> {
                     let mut path = (**path_arc).clone();
                     if import_policy(key, &mut path) {
                         if self.upsert_path(key.clone(), Arc::new(path)) {
-                            info!(route_key = ?key, peer_ip = %peer_ip, "adding route to Loc-RIB");
+                            debug!(route_key = ?key, peer_ip = %peer_ip, "adding route to Loc-RIB");
                         } else {
                             warn!(route_key = ?key, peer_ip = %peer_ip, "route rejected: max LS entries reached");
                             rejected.insert(key.clone());
@@ -1396,6 +1396,24 @@ mod tests {
         );
         // Both paths should exist
         assert_eq!(loc_rib.get_all_paths(&RouteKey::Prefix(prefix)).len(), 2);
+    }
+
+    #[test]
+    fn test_apply_peer_update_no_per_route_info_logs() {
+        let mut loc_rib = LocRib::default();
+        let peer_ip = test_peer_ip();
+        let key = RouteKey::Prefix(create_test_prefix());
+        let announce = PendingRoute::Announce(RoutePath {
+            key: key.clone(),
+            path: create_test_path(peer_ip, test_bgp_id()),
+        });
+        let withdraw = PendingRoute::Withdraw((key, None));
+
+        for (name, pending) in [("announce", announce), ("withdraw", withdraw)] {
+            let (_, logs) =
+                info_logs(|| loc_rib.apply_peer_update(peer_ip, &[pending], |_, _| true));
+            assert_eq!(logs, "", "{name}");
+        }
     }
 
     #[test]
