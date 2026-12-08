@@ -399,24 +399,19 @@ fn format_as_path(segments: &[AsPathSegment]) -> String {
     segments
         .iter()
         .map(|seg| {
-            let seg_type = AsPathSegmentType::try_from(seg.segment_type).unwrap_or_default();
-            match seg_type {
-                AsPathSegmentType::AsSequence => seg
-                    .asns
+            let asns = |sep: &str| {
+                seg.asns
                     .iter()
                     .map(|asn| asn.to_string())
                     .collect::<Vec<_>>()
-                    .join(" "),
-                AsPathSegmentType::AsSet => {
-                    format!(
-                        "{{{}}}",
-                        seg.asns
-                            .iter()
-                            .map(|asn| asn.to_string())
-                            .collect::<Vec<_>>()
-                            .join(",")
-                    )
-                }
+                    .join(sep)
+            };
+            // Confederation segments as FRR shows them (RFC 5065).
+            match AsPathSegmentType::try_from(seg.segment_type).unwrap_or_default() {
+                AsPathSegmentType::AsSequence => asns(" "),
+                AsPathSegmentType::AsSet => format!("{{{}}}", asns(",")),
+                AsPathSegmentType::AsConfedSequence => format!("({})", asns(" ")),
+                AsPathSegmentType::AsConfedSet => format!("[{}]", asns(" ")),
             }
         })
         .collect::<Vec<_>>()
@@ -550,4 +545,45 @@ fn format_large_community(lc: &LargeCommunity) -> String {
         "{}:{}:{}",
         lc.global_admin, lc.local_data_1, lc.local_data_2
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn segment(segment_type: AsPathSegmentType, asns: Vec<u32>) -> AsPathSegment {
+        AsPathSegment {
+            segment_type: segment_type.into(),
+            asns,
+        }
+    }
+
+    #[test]
+    fn test_format_as_path() {
+        let cases = [
+            (vec![], "-"),
+            (
+                vec![segment(AsPathSegmentType::AsSequence, vec![100, 200])],
+                "100 200",
+            ),
+            (
+                vec![segment(AsPathSegmentType::AsSet, vec![100, 200])],
+                "{100,200}",
+            ),
+            (
+                vec![
+                    segment(AsPathSegmentType::AsConfedSequence, vec![65002]),
+                    segment(AsPathSegmentType::AsSequence, vec![300]),
+                ],
+                "(65002) 300",
+            ),
+            (
+                vec![segment(AsPathSegmentType::AsConfedSet, vec![65003, 65004])],
+                "[65003 65004]",
+            ),
+        ];
+        for (segments, expected) in cases {
+            assert_eq!(format_as_path(&segments), expected, "{segments:?}");
+        }
+    }
 }
