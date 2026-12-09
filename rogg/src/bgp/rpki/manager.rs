@@ -15,7 +15,7 @@
 //! RtrManager: orchestrates RTR cache sessions, computes VRP diffs,
 //! manages preference-based failover, and delivers updates to the server.
 
-use crate::bgp::log::{info, warn};
+use crate::bgp::log::{debug, info, warn};
 use crate::bgp::rpki::rtr::Serial;
 use crate::bgp::rpki::session::CacheSession;
 use crate::bgp::rpki::vrp::Vrp;
@@ -53,7 +53,7 @@ impl RtrTransport {
 #[derive(Clone, Debug)]
 pub struct RtrCacheConfig {
     pub address: SocketAddr,
-    /// Lower values are preferred. Only the lowest tier is active at startup.
+    /// Lower values are preferred. A tier runs while no better tier has data.
     pub preference: u8,
     /// Transport to use for cache connection.
     pub transport: RtrTransport,
@@ -114,9 +114,9 @@ pub enum CacheEvent {
 /// How far a cache session got with its cache.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum SyncState {
-    /// Spawned, no batch yet.
+    /// Spawned, or connected with no unexpired data.
     Connecting,
-    /// Delivered a batch since its last disconnect.
+    /// Delivered a batch since its last disconnect, not yet expired.
     Synced,
     /// Disconnected since its last batch. The task keeps retrying.
     Down,
@@ -261,9 +261,12 @@ impl RtrManager {
 
     fn handle_batch(&mut self, batch: VrpBatch) {
         let addr = batch.cache_addr;
-        if let Some(handle) = self.sessions.get_mut(&addr) {
-            handle.state = SyncState::Synced;
-        }
+        // A session stopped after it sent this batch.
+        let Some(handle) = self.sessions.get_mut(&addr) else {
+            debug!(%addr, "ignoring VRP batch from stopped cache session");
+            return;
+        };
+        handle.state = SyncState::Synced;
         info!(%addr, session_id = batch.session_id, serial = ?batch.serial,
               vrps = batch.vrps.len(), "received VRP batch");
 
@@ -302,6 +305,11 @@ impl RtrManager {
 
     fn handle_expired(&mut self, addr: SocketAddr) {
         warn!(%addr, "cache data expired");
+        if let Some(handle) = self.sessions.get_mut(&addr) {
+            if handle.state == SyncState::Synced {
+                handle.state = SyncState::Connecting;
+            }
+        }
 
         let removed = self.compute_removal_diff(addr);
         self.per_cache_vrps.remove(&addr);
@@ -318,8 +326,8 @@ impl RtrManager {
 
     // -- Preference tiers --
 
-    /// Start the best tier, and each next tier while all caches of the ones
-    /// above are down. Stop tiers worse than the best synced one.
+    /// Run every tier up to the best one with a synced cache, or all tiers if
+    /// none is synced. Stop tiers worse than the best synced one.
     fn update_active_tiers(&mut self) {
         let mut tiers: Vec<u8> = self.all_configs.values().map(|c| c.preference).collect();
         tiers.sort_unstable();
@@ -328,19 +336,11 @@ impl RtrManager {
         let Some(&worst) = tiers.last() else {
             return;
         };
-        let run_up_to = tiers
-            .iter()
-            .copied()
-            .find(|pref| {
-                self.tier_states(*pref)
-                    .iter()
-                    .any(|state| *state != SyncState::Down)
-            })
-            .unwrap_or(worst);
         let synced_tier = tiers
             .iter()
             .copied()
             .find(|pref| self.tier_states(*pref).contains(&SyncState::Synced));
+        let run_up_to = synced_tier.unwrap_or(worst);
 
         let to_spawn: Vec<RtrCacheConfig> = self
             .all_configs
@@ -485,6 +485,23 @@ mod tests {
         }
     }
 
+    /// Registers a cache with a session handle and no running task.
+    fn add_session(manager: &mut RtrManager, port: u16, preference: u8, state: SyncState) {
+        let (shutdown_tx, _) = oneshot::channel();
+        manager
+            .all_configs
+            .insert(addr(port), config(port, preference));
+        manager.sessions.insert(
+            addr(port),
+            CacheSessionHandle {
+                config: config(port, preference),
+                state,
+                shutdown_tx,
+                _join_handle: tokio::spawn(async {}),
+            },
+        );
+    }
+
     // Test diff computation when two caches have overlapping VRPs
     #[tokio::test]
     async fn test_batch_diff_overlapping_vrps() {
@@ -504,6 +521,7 @@ mod tests {
         manager.per_cache_vrps.insert(addr(8282), cache1_vrps);
 
         // Cache 2 has vrp_b and vrp_shared
+        add_session(&mut manager, 8283, 0, SyncState::Connecting);
         let batch = VrpBatch {
             cache_addr: addr(8283),
             session_id: 1,
@@ -584,10 +602,12 @@ mod tests {
         let mut cache_vrps = HashSet::new();
         cache_vrps.insert(vrp1.clone());
         manager.per_cache_vrps.insert(addr(8282), cache_vrps);
+        add_session(&mut manager, 8282, 0, SyncState::Synced);
 
         manager.handle_expired(addr(8282));
 
         assert!(!manager.per_cache_vrps.contains_key(&addr(8282)));
+        assert_eq!(manager.sessions[&addr(8282)].state, SyncState::Connecting);
 
         let update = server_op_rx.try_recv().expect("should have update");
         match update {
@@ -613,6 +633,7 @@ mod tests {
         manager.per_cache_vrps.insert(addr(8282), cache_vrps);
 
         // After withdrawal, cache has no VRPs
+        add_session(&mut manager, 8282, 0, SyncState::Synced);
         let batch = VrpBatch {
             cache_addr: addr(8282),
             session_id: 1,
@@ -631,5 +652,23 @@ mod tests {
             }
             _ => panic!("expected VrpUpdate"),
         }
+    }
+
+    // A batch from a session that was stopped after sending it is dropped
+    #[tokio::test]
+    async fn test_batch_from_stopped_session_ignored() {
+        let (_, command_rx) = mpsc::unbounded_channel();
+        let (server_tx, mut server_op_rx) = mpsc::unbounded_channel();
+        let mut manager = RtrManager::new(command_rx, server_tx);
+
+        manager.handle_batch(VrpBatch {
+            cache_addr: addr(8282),
+            session_id: 1,
+            serial: Serial(1),
+            vrps: HashSet::from([vrp("10.0.0.0/8", 24, 65001)]),
+        });
+
+        assert!(manager.per_cache_vrps.is_empty());
+        assert!(server_op_rx.try_recv().is_err());
     }
 }

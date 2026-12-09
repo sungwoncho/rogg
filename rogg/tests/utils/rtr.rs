@@ -23,6 +23,7 @@ use russh::keys::{Algorithm, PrivateKey};
 use russh::server::{Auth, Msg, Session};
 use russh::{Channel, ChannelId, ChannelStream};
 use std::collections::HashMap;
+use std::future::pending;
 use std::sync::Arc;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
@@ -197,6 +198,22 @@ impl FakeTcpCache {
     pub async fn accept(&mut self) {
         let (stream, _) = self.listener.accept().await.unwrap();
         self.cache.set_stream(stream);
+    }
+
+    /// Answer the Reset Query of every connection with `vrps` and keep it
+    /// open. A connection the client closes early only ends its own task.
+    pub async fn serve_vrps(self, vrps: Vec<Vrp>) {
+        loop {
+            let (stream, _) = self.listener.accept().await.unwrap();
+            let vrps = vrps.clone();
+            tokio::spawn(async move {
+                let mut cache = FakeCache::new();
+                cache.set_stream(stream);
+                cache.read_reset_query().await;
+                cache.send_vrps(&vrps).await;
+                pending::<()>().await;
+            });
+        }
     }
 
     pub async fn read_message(&mut self) -> Message {

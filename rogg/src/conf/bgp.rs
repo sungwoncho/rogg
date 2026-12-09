@@ -773,7 +773,7 @@ impl std::str::FromStr for TransportType {
 pub struct RpkiCacheConfig {
     /// Address in "host:port" format (e.g. "127.0.0.1:8282").
     pub address: String,
-    /// Preference tier. Lower values are preferred; only the lowest tier is active at startup.
+    /// Preference tier. Lower values are preferred; a tier runs while no better tier has data.
     #[serde(default)]
     pub preference: u8,
     /// Transport type: "tcp" (default) or "ssh".
