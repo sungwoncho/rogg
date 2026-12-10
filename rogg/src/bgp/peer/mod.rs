@@ -32,13 +32,15 @@ use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::io::{self, Error};
 use std::net::{IpAddr, SocketAddr};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
 
 use std::time::{Duration, Instant};
 
 use crate::bgp::metrics;
 use crate::telemetry::{MetricRecord, Unit, Value};
 use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{mpsc, oneshot, Notify};
 use tokio::task::JoinHandle;
 
 /// Runtime Graceful Restart state for a peer (RFC 4724)
@@ -293,6 +295,50 @@ pub struct LocalConfig {
 enum QueuedMessage {
     Update(Vec<u8>),
     RouteRefresh(Vec<u8>),
+}
+
+/// Route events a peer has handed to the server that the server has not
+/// processed yet. The peer stops reading its socket while this is at
+/// [`UpdateBacklog::LIMIT`], so a peer sending faster than the server keeps
+/// up is slowed down by TCP flow control instead of growing the server's
+/// queue without bound and delaying every other peer's updates.
+#[derive(Clone, Default)]
+struct UpdateBacklog {
+    routes: Arc<AtomicUsize>,
+    drained: Arc<Notify>,
+}
+
+impl UpdateBacklog {
+    /// Unprocessed route events at which the peer stops reading.
+    const LIMIT: usize = 2000;
+
+    fn is_full(&self) -> bool {
+        self.routes.load(Ordering::Acquire) >= Self::LIMIT
+    }
+
+    /// Count `routes` as handed to the server until the returned credit is
+    /// dropped.
+    fn take(&self, routes: usize) -> UpdateCredit {
+        self.routes.fetch_add(routes, Ordering::AcqRel);
+        UpdateCredit {
+            backlog: self.clone(),
+            routes,
+        }
+    }
+}
+
+/// Carried with a [`ServerOp::PeerUpdate`]. Dropping it, once the server has
+/// processed the routes, lets the peer read again.
+pub struct UpdateCredit {
+    backlog: UpdateBacklog,
+    routes: usize,
+}
+
+impl Drop for UpdateCredit {
+    fn drop(&mut self) {
+        self.backlog.routes.fetch_sub(self.routes, Ordering::AcqRel);
+        self.backlog.drained.notify_one();
+    }
 }
 
 /// A pending route announcement or withdrawal awaiting flush to server.
@@ -551,6 +597,8 @@ pub struct Peer {
     gr_state: Option<GracefulRestartState>,
     /// Accumulated route events awaiting flush to server, in temporal order.
     pending_routes: Vec<PendingRoute>,
+    /// Route events flushed to the server and not yet processed by it.
+    update_backlog: UpdateBacklog,
     /// AFI/SAFIs whose session_convergence was emitted this session.
     convergence_reported: HashSet<AfiSafi>,
 }
@@ -600,6 +648,7 @@ impl Peer {
             capabilities: PeerCapabilities::default(),
             gr_state: None,
             pending_routes: Vec::new(),
+            update_backlog: UpdateBacklog::default(),
             convergence_reported: HashSet::new(),
         }
     }
@@ -625,9 +674,12 @@ impl Peer {
 
     /// Flush accumulated route events to the server in temporal order.
     fn flush_pending_routes(&mut self) {
+        let routes = std::mem::take(&mut self.pending_routes);
+        let credit = self.update_backlog.take(routes.len());
         let _ = self.server_tx.send(ServerOp::PeerUpdate {
             peer_ip: self.addr,
-            routes: std::mem::take(&mut self.pending_routes),
+            routes,
+            credit,
         });
     }
 
@@ -1161,6 +1213,7 @@ pub mod test_helpers {
             capabilities: PeerCapabilities::default(),
             gr_state: None,
             pending_routes: Vec::new(),
+            update_backlog: UpdateBacklog::default(),
             convergence_reported: HashSet::new(),
         }
     }

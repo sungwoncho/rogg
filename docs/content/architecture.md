@@ -76,6 +76,14 @@ UPDATE messages, so `handle_peer_update` validates each attribute set
 (`Arc<PathAttrs>`, one per UPDATE) separately (`withdraw_invalid_routes`),
 not the batch as a whole.
 
+Each `PeerUpdate` carries an `UpdateCredit` that the server drops once it has
+processed the batch. While a peer has 2000 or more routes handed to the
+server and not yet processed (`UpdateBacklog`), its task stops reading the
+connection, so TCP flow control slows down a peer that sends faster than
+the server keeps up. Its routes then cannot pile up ahead of other peers'
+in the server's queue. Messages left unread meanwhile still count as
+received for the hold timer.
+
 ## NEXT_HOP on export
 
 `build_export_next_hop` in `peer/outgoing.rs` picks the NEXT_HOP of each

@@ -693,6 +693,7 @@ pub(super) mod tests {
             capabilities: PeerCapabilities::default(),
             gr_state: None,
             pending_routes: Vec::new(),
+            update_backlog: crate::bgp::peer::UpdateBacklog::default(),
         }
     }
 

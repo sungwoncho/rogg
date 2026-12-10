@@ -16,7 +16,7 @@ use super::metrics::MetricsSnapshot;
 use super::{AdminState, BgpServer, BmpOp, BmpPeerIdentity, BmpPeerStats, PeerInfo};
 use crate::bgp::log::{debug, info, warn};
 use crate::bgp::metrics;
-use crate::bgp::peer::{BgpState, PeerCapabilities, PeerOp, PendingRoute};
+use crate::bgp::peer::{BgpState, PeerCapabilities, PeerOp, PendingRoute, UpdateCredit};
 use crate::bgp::policy::{AfiSafiPolicies, PolicyResult};
 use crate::bgp::rib::rib_loc::RouteDelta;
 use crate::bgp::rib::{Path, PathAttrs, RouteKey, RoutePath, DEFAULT_LOCAL_PREF};
@@ -65,6 +65,8 @@ pub enum ServerOp {
     PeerUpdate {
         peer_ip: IpAddr,
         routes: Vec<PendingRoute>,
+        /// Released once the routes are processed, so the peer reads again.
+        credit: UpdateCredit,
     },
     PeerDisconnected {
         peer_ip: IpAddr,
@@ -147,8 +149,13 @@ impl BgpServer {
             ServerOp::PeerHandshakeComplete { peer_ip, asn } => {
                 self.handle_peer_handshake_complete(peer_ip, asn);
             }
-            ServerOp::PeerUpdate { peer_ip, routes } => {
+            ServerOp::PeerUpdate {
+                peer_ip,
+                routes,
+                credit,
+            } => {
                 self.handle_peer_update(peer_ip, routes).await;
+                drop(credit);
             }
             ServerOp::PeerConnectionInfo {
                 peer_ip,
