@@ -383,6 +383,8 @@ pub struct PeerInfo {
     pub rr_stale_timers: ServerOpTimers<AfiSafi>,
     /// Start of the last route refresh resend per AFI/SAFI.
     pub last_resend: HashMap<AfiSafi, Instant>,
+    /// AFI/SAFIs with routes still stale from the last GR restart.
+    pub gr_stale_afi_safis: HashSet<AfiSafi>,
     /// Identity of the BMP session if a PeerUp has been emitted for it.
     /// Reused for the matching PeerDown for exactly-once PeerUp/PeerDown.
     pub bmp_session: Option<BmpPeerIdentity>,
@@ -465,6 +467,7 @@ impl PeerInfo {
             llgr_timers: ServerOpTimers::new(),
             rr_stale_timers: ServerOpTimers::new(),
             last_resend: HashMap::new(),
+            gr_stale_afi_safis: HashSet::new(),
             bmp_session: None,
         }
     }
