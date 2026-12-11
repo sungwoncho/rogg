@@ -15,7 +15,7 @@
 use super::config::{commit_config, save_config};
 use super::Error;
 use super::{
-    bmp_route_format, AdminState, BgpServer, BmpOp, BmpPeerStats, GetPeerResponse,
+    bmp_route_format, bmp_update_fits, AdminState, BgpServer, BmpOp, BmpPeerStats, GetPeerResponse,
     GetPeersResponse, PeerInfo, PolicyDirection, ResetType, Rib,
 };
 use crate::bgp::log::info;
@@ -1824,7 +1824,11 @@ pub(super) fn send_initial_bmp_state(
                 })
                 .collect();
             let batches = batch_announcements(&announcements, &format.add_path);
-            for update in batches.iter().flat_map(|batch| batch.to_updates(format)) {
+            for update in batches
+                .iter()
+                .flat_map(|batch| batch.to_updates(format))
+                .filter(|update| bmp_update_fits(peer_ip, update))
+            {
                 let _ = task_tx.send(Arc::new(BmpOp::RouteMonitoring {
                     peer_ip,
                     peer_as: asn,

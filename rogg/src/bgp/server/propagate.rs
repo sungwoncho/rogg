@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use super::{bmp_route_format, BgpServer, BmpOp, ConnectionInfo};
+use super::{bmp_route_format, bmp_update_fits, BgpServer, BmpOp, ConnectionInfo};
 use crate::bgp::log::{info, warn};
 use crate::bgp::peer::outgoing::{
     batch_announcements, propagate_routes_to_peer, PeerExportContext,
@@ -229,7 +229,11 @@ impl BgpServer {
         // Send announcements batched by path attributes
         if !announced.is_empty() {
             let batches = batch_announcements(announced, &format.add_path);
-            for update in batches.iter().flat_map(|batch| batch.to_updates(format)) {
+            for update in batches
+                .iter()
+                .flat_map(|batch| batch.to_updates(format))
+                .filter(|update| bmp_update_fits(peer_ip, update))
+            {
                 self.broadcast_bmp(BmpOp::RouteMonitoring {
                     peer_ip,
                     peer_as,
