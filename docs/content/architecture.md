@@ -154,9 +154,13 @@ All inbound-connection policy is one match in `on_conn_accepted`
 - Connect / Active / OpenSent, `conn` was dialed, nothing held yet: hold it
   as `conn_pending`.
 - Any other case up to OpenConfirm: drop it.
-- Established with graceful restart negotiated: adopt it and drop the old
-  session without NOTIFICATION, so routes stay (RFC 4724). Without GR:
-  reject with CEASE (Connection Rejected).
+- Established with graceful restart negotiated: hold it as `conn_pending`
+  and send our OPEN on it. Once the peer sends OPEN and then KEEPALIVE on
+  it, adopt it and drop the old session without NOTIFICATION, so routes
+  stay (RFC 4724). Anything else on it (a close, a NOTIFICATION such as the
+  Cease from the losing side of a simultaneous dial) drops it and keeps the
+  session. A newer connection replaces a held one. Without GR: reject with
+  CEASE (Connection Rejected).
 
 Resolution:
 

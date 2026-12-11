@@ -240,7 +240,7 @@ impl Peer {
         self.local_config.asn > remote_asn
     }
 
-    fn build_open_message(&self) -> OpenMessage {
+    pub(super) fn build_open_message(&self) -> OpenMessage {
         if self.capabilities_suppressed {
             // RFC 5492: peer rejected capabilities, send bare OPEN.
             OpenMessage::new(

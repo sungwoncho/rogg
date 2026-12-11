@@ -23,7 +23,7 @@ use crate::telemetry::Unit;
 use std::net::SocketAddr;
 use std::time::Duration;
 
-const INITIAL_HOLD_TIME: Duration = Duration::from_secs(240);
+pub(super) const INITIAL_HOLD_TIME: Duration = Duration::from_secs(240);
 
 impl Peer {
     /// Handle Connect state - attempt TCP connection or wait for DelayOpen timer.
