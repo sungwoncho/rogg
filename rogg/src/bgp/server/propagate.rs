@@ -84,6 +84,7 @@ impl BgpServer {
             let ctx = PeerExportContext {
                 peer_addr: *peer_addr,
                 peer_tx: &peer_tx,
+                session: conn.session,
                 local_asn,
                 peer_asn,
                 local_ipv4,
@@ -120,6 +121,7 @@ impl BgpServer {
         let (
             peer_asn,
             peer_tx,
+            session,
             capabilities,
             send_format,
             local_ipv4,
@@ -145,6 +147,7 @@ impl BgpServer {
             (
                 peer_asn,
                 peer_tx,
+                conn.session,
                 capabilities,
                 send_format,
                 local_ipv4,
@@ -161,6 +164,7 @@ impl BgpServer {
         let ctx = PeerExportContext {
             peer_addr: peer_ip,
             peer_tx: &peer_tx,
+            session,
             local_asn: self.config.asn,
             peer_asn,
             local_ipv4,

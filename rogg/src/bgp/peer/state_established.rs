@@ -211,8 +211,15 @@ impl Peer {
 
                 Some(msg) = self.peer_rx.recv() => {
                     match msg {
-                        PeerOp::SendUpdate(update_bytes) => {
-                            self.send_queue.push(QueuedMessage::Update(update_bytes));
+                        PeerOp::SendUpdate { session, update } => {
+                            // Built before the server saw this session start:
+                            // the server resends its routes for this session.
+                            if session != self.session {
+                                debug!(peer_ip = %peer_ip, session, current = self.session,
+                                       "dropping UPDATE built for an earlier session");
+                                continue;
+                            }
+                            self.send_queue.push(QueuedMessage::Update(update));
                             if !self.send_queue_if_mrai_open().await {
                                 return false;
                             }
@@ -323,7 +330,10 @@ impl Peer {
                             self.try_process_event(&FsmEvent::ManualStop).await;
                             return false;
                         }
-                        PeerOp::LocalRibSent { afi_safi } => {
+                        PeerOp::LocalRibSent { session, afi_safi } => {
+                            if session != self.session {
+                                continue;
+                            }
                             debug!(peer_ip = %peer_ip, %afi_safi, "loc-rib sent");
 
                             if let Some(gr_state) = &mut self.gr_state {
@@ -406,10 +416,13 @@ mod tests {
     use super::*;
     use crate::bgp::peer::states::tests::create_test_peer_with_state;
     use crate::bgp::peer::BgpOpenParams;
+    use crate::bgp::peer::GracefulRestartState;
     use crate::bgp::peer::PeerCapabilities;
     use crate::bgp::wire::msg_notification::{
         CeaseSubcode, MessageHeaderError, OpenMessageError, UpdateMessageError,
     };
+    use crate::bgp::wire::multiprotocol::{Afi, Safi};
+    use std::collections::{HashMap, HashSet};
     use tokio::sync::mpsc;
     use tokio::time::timeout;
 
@@ -972,7 +985,12 @@ mod tests {
             let (peer_tx, peer_rx) = mpsc::unbounded_channel();
             peer.peer_rx = peer_rx;
             for _ in 0..2 {
-                peer_tx.send(PeerOp::SendUpdate(vec![0; 19])).unwrap();
+                peer_tx
+                    .send(PeerOp::SendUpdate {
+                        session: peer.session,
+                        update: vec![0; 19],
+                    })
+                    .unwrap();
             }
 
             let _ = timeout(Duration::from_millis(500), peer.handle_established()).await;
@@ -980,5 +998,61 @@ mod tests {
             assert_eq!(peer.statistics.update_sent, sent, "{name}: sent");
             assert_eq!(peer.send_queue.len(), queued, "{name}: queued");
         }
+    }
+
+    #[tokio::test]
+    async fn test_established_drops_updates_for_earlier_session() {
+        // The server learns of a reset only after the peer task does, and
+        // keeps building UPDATEs for the old session meanwhile. Those must
+        // not go out on the new session: the server forgets what it sent
+        // on the old one and would never withdraw them.
+        let mut peer = create_test_peer_with_state(BgpState::Established).await;
+        peer.session = 2;
+        let (peer_tx, peer_rx) = mpsc::unbounded_channel();
+        peer.peer_rx = peer_rx;
+        for session in [1, 2, 1] {
+            peer_tx
+                .send(PeerOp::SendUpdate {
+                    session,
+                    update: vec![0; 19],
+                })
+                .unwrap();
+        }
+
+        let _ = timeout(Duration::from_millis(500), peer.handle_established()).await;
+
+        assert_eq!(peer.statistics.update_sent, 1);
+        assert!(peer.send_queue.is_empty());
+    }
+
+    #[tokio::test]
+    async fn test_established_ignores_local_rib_sent_for_earlier_session() {
+        // A LocalRibSent for the old session must not send End-of-RIB before
+        // the server has resent its routes for this one.
+        let afi_safi = AfiSafi::new(Afi::Ipv4, Safi::Unicast);
+        let mut peer = create_test_peer_with_state(BgpState::Established).await;
+        peer.session = 2;
+        peer.gr_state = Some(GracefulRestartState {
+            in_restart: HashMap::new(),
+            restart_timer: None,
+            eor_received: HashSet::new(),
+            afi_safis: HashSet::from([afi_safi]),
+            eor_sent: HashSet::new(),
+            loc_rib_received: HashMap::new(),
+        });
+        let (peer_tx, peer_rx) = mpsc::unbounded_channel();
+        peer.peer_rx = peer_rx;
+        peer_tx
+            .send(PeerOp::LocalRibSent {
+                session: 1,
+                afi_safi,
+            })
+            .unwrap();
+
+        let _ = timeout(Duration::from_millis(200), peer.handle_established()).await;
+
+        let gr_state = peer.gr_state.as_ref().unwrap();
+        assert!(gr_state.loc_rib_received.is_empty());
+        assert_eq!(peer.statistics.update_sent, 0);
     }
 }

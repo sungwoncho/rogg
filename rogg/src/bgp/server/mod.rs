@@ -277,6 +277,9 @@ pub struct ConnectionState {
     /// When this connection entered its current state. None until the first
     /// state change.
     pub state_changed_at: Option<Instant>,
+    /// The peer task's number for the session, set when it reaches
+    /// Established. Tags what the server sends for it (PeerOp::SendUpdate).
+    pub session: u64,
 }
 
 impl ConnectionState {
