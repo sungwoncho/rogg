@@ -369,26 +369,7 @@ impl BgpServer {
         }
         info!(%peer_ip, ?gr_afi_safis, "peer session ended");
 
-        // Delete routes still stale from the previous restart (RFC 4724
-        // Section 4.2). Families in the LLGR phase keep theirs (RFC 9494).
-        let llgr_families: HashSet<AfiSafi> = self
-            .peers
-            .get(&peer_ip)
-            .map(|peer_info| peer_info.llgr_timers.keys().into_iter().collect())
-            .unwrap_or_default();
-        let previously_stale: Vec<AfiSafi> = self
-            .loc_rib
-            .stale_afi_safis(peer_ip)
-            .into_iter()
-            .filter(|afi_safi| gr_afi_safis.contains(afi_safi) && !llgr_families.contains(afi_safi))
-            .collect();
-        let delta = self.sweep_stale_routes(peer_ip, &previously_stale);
-        self.propagate_routes(delta).await;
-
-        for afi_safi in &gr_afi_safis {
-            let count = self.mark_stale_routes(peer_ip, *afi_safi);
-            debug!(%peer_ip, %afi_safi, count, "marked routes as stale");
-        }
+        self.retain_gr_routes(peer_ip, &gr_afi_safis).await;
 
         // Only propagate withdrawals if the disconnected connection was Established
         if was_established {
@@ -399,6 +380,33 @@ impl BgpServer {
         // BMP: Peer Down notification (only if a PeerUp was emitted and no
         // Established connection remains).
         self.bmp_peer_down_if_ended(peer_ip, reason);
+    }
+
+    /// Keep the peer's routes for the GR families as stale. Routes still stale
+    /// from the previous restart are deleted (RFC 4724 Section 4.2). Families
+    /// in the LLGR phase keep theirs (RFC 9494).
+    async fn retain_gr_routes(&mut self, peer_ip: IpAddr, gr_afi_safis: &[AfiSafi]) {
+        let Some(peer_info) = self.peers.get(&peer_ip) else {
+            return;
+        };
+        let llgr_families = peer_info.llgr_timers.keys();
+        let previously_stale: Vec<AfiSafi> = gr_afi_safis
+            .iter()
+            .filter(|afi_safi| {
+                peer_info.gr_stale_afi_safis.contains(afi_safi) && !llgr_families.contains(afi_safi)
+            })
+            .copied()
+            .collect();
+        let delta = self.sweep_stale_routes(peer_ip, &previously_stale);
+        self.propagate_routes(delta).await;
+
+        for afi_safi in gr_afi_safis {
+            let count = self.mark_stale_routes(peer_ip, *afi_safi);
+            debug!(%peer_ip, %afi_safi, count, "marked routes as stale");
+        }
+        if let Some(peer_info) = self.peers.get_mut(&peer_ip) {
+            peer_info.gr_stale_afi_safis = gr_afi_safis.iter().copied().collect();
+        }
     }
 
     /// Emit a BMP PeerDown if the peer's session just ended: a PeerUp was
@@ -518,6 +526,7 @@ impl BgpServer {
     pub(crate) async fn remove_peer_routes(&mut self, peer_ip: IpAddr) {
         if let Some(peer_info) = self.peers.get_mut(&peer_ip) {
             peer_info.llgr_timers.cancel_all();
+            peer_info.gr_stale_afi_safis.clear();
             peer_info.adj_rib_in.clear();
         }
         let delta = self.loc_rib.remove_routes_from_peer(peer_ip);
@@ -596,6 +605,9 @@ impl BgpServer {
     fn sweep_stale_routes(&mut self, peer_ip: IpAddr, afi_safis: &[AfiSafi]) -> RouteDelta {
         if let Some(peer) = self.peers.get_mut(&peer_ip) {
             peer.adj_rib_in.sweep_stale(afi_safis);
+            for afi_safi in afi_safis {
+                peer.gr_stale_afi_safis.remove(afi_safi);
+            }
         }
         self.loc_rib.remove_peer_routes_stale(peer_ip, afi_safis)
     }
@@ -656,6 +668,7 @@ impl BgpServer {
         peer.adj_rib_in.clear();
         peer.disabled_afi_safi.clear();
         peer.adj_rib_out.clear();
+        peer.gr_stale_afi_safis.clear();
         // PeerDown is sent below, not again when the peer reports the disconnect
         peer.bmp_session = None;
 
