@@ -653,6 +653,44 @@ impl UpdateMessage {
         })
     }
 
+    /// Routes in the classic NLRI field, which use NEXT_HOP (RFC 4760 Section 3).
+    pub fn classic_nlri(&self) -> &[Nlri] {
+        &self.nlri_list
+    }
+
+    /// Routes in MP_REACH_NLRI.
+    pub fn mp_reach_nlri(&self) -> Vec<Nlri> {
+        let mut nlri = Vec::new();
+        for attr in &self.path_attributes {
+            if let PathAttrValue::MpReachNlri(ref mp_reach) = attr.value {
+                nlri.extend_from_slice(&mp_reach.nlri);
+            }
+        }
+        nlri
+    }
+
+    /// The NEXT_HOP attribute.
+    pub fn next_hop_attr(&self) -> Option<NextHopAddr> {
+        self.path_attributes.iter().find_map(|attr| {
+            if let PathAttrValue::NextHop(ref next_hop) = attr.value {
+                Some(*next_hop)
+            } else {
+                None
+            }
+        })
+    }
+
+    /// The next hop in MP_REACH_NLRI.
+    pub fn mp_reach_next_hop(&self) -> Option<NextHopAddr> {
+        self.path_attributes.iter().find_map(|attr| {
+            if let PathAttrValue::MpReachNlri(ref mp_reach) = attr.value {
+                Some(mp_reach.next_hop)
+            } else {
+                None
+            }
+        })
+    }
+
     pub fn next_hop(&self) -> Option<NextHopAddr> {
         // First check for MP_REACH_NLRI
         for attr in &self.path_attributes {
@@ -821,10 +859,11 @@ impl UpdateMessage {
         // RFC 4271 Section 5 + RFC 4760 Section 3: ORIGIN and AS_PATH must
         // be present when advertising routes via either NLRI field or MP_REACH_NLRI.
         let has_mp_reach_nlri = path_attributes.iter().any(
-            |attr| matches!(&attr.value, PathAttrValue::MpReachNlri(mp) if !mp.nlri.is_empty()),
+            |attr| matches!(&attr.value, PathAttrValue::MpReachNlri(mp) if !mp.nlri.is_empty() || !mp.ls_nlri.is_empty()),
         );
         if !nlri_list.is_empty() || has_mp_reach_nlri {
-            treat_as_withdraw |= !validate_well_known_mandatory_attributes(&path_attributes);
+            treat_as_withdraw |=
+                !validate_well_known_mandatory_attributes(&path_attributes, !nlri_list.is_empty());
         }
 
         if treat_as_withdraw {
@@ -850,10 +889,21 @@ impl UpdateMessage {
                 "treat-as-withdraw per RFC 7606"
             );
 
-            Ok(Self::new_withdraw(
-                all_withdrawn.into_iter().collect(),
-                format,
-            ))
+            let mut message = Self::new_withdraw(all_withdrawn.into_iter().collect(), format);
+            for (afi_safi, ls_withdrawn) in collect_ls_nlri(&path_attributes) {
+                message.path_attributes.push(PathAttribute {
+                    flags: PathAttrFlag(PathAttrFlag::OPTIONAL),
+                    value: PathAttrValue::MpUnreachNlri(MpUnreachNlri {
+                        afi: afi_safi.afi,
+                        safi: afi_safi.safi,
+                        withdrawn_routes: vec![],
+                        ls_withdrawn,
+                    }),
+                });
+            }
+            message.total_path_attributes_len =
+                write_path_attributes(&message.path_attributes, format.use_4byte_asn).len() as u16;
+            Ok(message)
         } else {
             Ok(UpdateMessage {
                 withdrawn_routes_len,
@@ -931,6 +981,16 @@ impl UpdateMessage {
             }
         }
     }
+}
+
+/// Where an UPDATE carries reachable routes. Each has its own next hop
+/// (RFC 4760 Section 3).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NlriField {
+    /// The classic NLRI field, with the NEXT_HOP attribute.
+    Classic,
+    /// MP_REACH_NLRI, with the next hop in that attribute.
+    MpReach,
 }
 
 #[derive(Debug, PartialEq, Clone)]
@@ -1040,6 +1100,27 @@ fn collect_mp_nlri(path_attributes: &[PathAttribute]) -> Vec<Nlri> {
         }
     }
     nlri
+}
+
+/// Collect BGP-LS NLRI from MP_REACH_NLRI and MP_UNREACH_NLRI, grouped by family.
+fn collect_ls_nlri(path_attributes: &[PathAttribute]) -> Vec<(AfiSafi, Vec<LsNlri>)> {
+    let mut groups: Vec<(AfiSafi, Vec<LsNlri>)> = Vec::new();
+    for attr in path_attributes {
+        let (afi, safi, ls) = match &attr.value {
+            PathAttrValue::MpReachNlri(mp) => (mp.afi, mp.safi, &mp.ls_nlri),
+            PathAttrValue::MpUnreachNlri(mp) => (mp.afi, mp.safi, &mp.ls_withdrawn),
+            _ => continue,
+        };
+        if ls.is_empty() {
+            continue;
+        }
+        let afi_safi = AfiSafi::new(afi, safi);
+        match groups.iter_mut().find(|(family, _)| *family == afi_safi) {
+            Some((_, nlri)) => nlri.extend(ls.iter().cloned()),
+            None => groups.push((afi_safi, ls.clone())),
+        }
+    }
+    groups
 }
 
 #[cfg(test)]
@@ -1757,6 +1838,11 @@ mod tests {
                     flags: PathAttrFlag(PathAttrFlag::TRANSITIVE),
                     value: PathAttrValue::AsPath(AsPath { segments: vec![] }),
                 },
+                // Required for the classic NLRI (RFC 4760 Section 3).
+                PathAttribute {
+                    flags: PathAttrFlag(PathAttrFlag::TRANSITIVE),
+                    value: PathAttrValue::NextHop(NextHopAddr::Ipv4(Ipv4Addr::new(172, 16, 0, 1))),
+                },
                 PathAttribute {
                     flags: PathAttrFlag(PathAttrFlag::OPTIONAL),
                     value: PathAttrValue::MpReachNlri(mp_reach),
@@ -1787,12 +1873,24 @@ mod tests {
             let bytes = msg.to_bytes();
             let parsed = UpdateMessage::from_bytes(bytes, format).unwrap();
 
+            // Each NLRI field keeps its own next hop.
             assert_eq!(
-                parsed.next_hop(),
+                parsed.mp_reach_next_hop(),
                 Some(NextHopAddr::Ipv4(Ipv4Addr::new(192, 168, 1, 1))),
                 "{}",
                 desc
             );
+            assert_eq!(
+                parsed.mp_reach_nlri(),
+                vec![nlri_v4(10, 0, 0, 0, 8, path_id)]
+            );
+            assert_eq!(
+                parsed.next_hop_attr(),
+                Some(NextHopAddr::Ipv4(Ipv4Addr::new(172, 16, 0, 1))),
+                "{}",
+                desc
+            );
+            assert_eq!(parsed.classic_nlri(), &[nlri_v4(40, 0, 0, 0, 8, path_id)]);
 
             // Verify combined NLRI (traditional 40.0.0.0/8 + MP_REACH 10.0.0.0/8)
             let mut nlri = parsed.nlri_list();
@@ -2995,5 +3093,44 @@ mod tests {
         let decoded_ls = decoded.ls_withdrawn_list();
         assert_eq!(decoded_ls.len(), 1);
         assert_eq!(decoded_ls[0].raw, ls_nlri.raw);
+    }
+
+    #[test]
+    fn test_ls_treat_as_withdraw_keeps_session() {
+        use crate::bgp::bgpls_nlri::{
+            build_ls_nlri, LsDescriptors, LsNlriType, LsProtocolId, NodeDescriptor,
+        };
+
+        let ls_nlri = build_ls_nlri(
+            LsNlriType::Node,
+            LsProtocolId::IsIsL1,
+            42,
+            LsDescriptors::Node {
+                local_node: NodeDescriptor {
+                    igp_router_id: Some(vec![1, 2, 3, 4]),
+                    ..NodeDescriptor::default()
+                },
+            },
+            None,
+        );
+        let ls_family = AfiSafi::new(Afi::LinkState, Safi::LinkState);
+        let msg = UpdateMessage::new_ls(
+            &test_path(),
+            vec![ls_nlri.clone()],
+            ls_family,
+            DEFAULT_FORMAT,
+        );
+
+        // Append a MED with a 3-octet value (RFC 7606 Section 7.4: treat-as-withdraw).
+        let mut bytes = msg.to_bytes();
+        let attrs_len = u16::from_be_bytes([bytes[2], bytes[3]]) + 6;
+        bytes[2..4].copy_from_slice(&attrs_len.to_be_bytes());
+        bytes.extend_from_slice(&[0x80, 4, 3, 0, 0, 1]);
+
+        let decoded = UpdateMessage::from_bytes(bytes, DEFAULT_FORMAT).unwrap();
+        assert!(decoded.ls_nlri_list().is_empty());
+        let withdrawn = decoded.ls_withdrawn_list();
+        assert_eq!(withdrawn.len(), 1);
+        assert_eq!(withdrawn[0].raw, ls_nlri.raw);
     }
 }
