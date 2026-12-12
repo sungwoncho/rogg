@@ -377,3 +377,117 @@ async fn test_eorr_sweeps_all_routes() {
     // All routes should be purged
     poll_route_withdrawal(&[&server]).await;
 }
+
+/// RFC 7313 Section 4: an UPDATE received just before BoRR belongs to the
+/// old set, so BoRR marks it stale and EoRR purges it if not re-advertised.
+#[tokio::test]
+async fn test_update_before_borr_marked_stale() {
+    let (server, mut fake) = setup_enhanced_rr_peers().await;
+
+    fake_announce_prefix(&server, &mut fake, &[24, 10, 0, 1], "10.0.1.0/24").await;
+
+    let update = |nlri: &[u8]| {
+        build_raw_update(
+            &[],
+            &[
+                &attr_origin_igp(),
+                &attr_as_path_empty(),
+                &attr_next_hop(fake.address.parse().unwrap()),
+                &attr_local_pref(100),
+            ],
+            nlri,
+            None,
+        )
+    };
+    // One write: UPDATE 10.0.2.0/24, BoRR, UPDATE 10.0.1.0/24, EoRR, then
+    // 10.0.3.0/24 so we know when the server has processed the EoRR.
+    let mut bytes = update(&[24, 10, 0, 2]);
+    bytes.extend(build_raw_route_refresh(1, 1, 1));
+    bytes.extend(update(&[24, 10, 0, 1]));
+    bytes.extend(build_raw_route_refresh(1, 2, 1));
+    bytes.extend(update(&[24, 10, 0, 3]));
+    fake.send_raw(&bytes).await;
+
+    poll_until(
+        || async { has_route(&server, "10.0.3.0/24").await },
+        "Timeout waiting for 10.0.3.0/24",
+    )
+    .await;
+    assert!(
+        !has_route(&server, "10.0.2.0/24").await,
+        "10.0.2.0/24 sent before BoRR should be purged by EoRR"
+    );
+    assert!(
+        has_route(&server, "10.0.1.0/24").await,
+        "10.0.1.0/24 should survive EoRR"
+    );
+}
+
+/// Read UPDATEs until one carries NLRI, skipping End-of-RIB markers.
+async fn read_announced_prefixes(fake: &mut FakePeer) -> Vec<String> {
+    loop {
+        let update = fake.read_update().await;
+        let prefixes = update.nlri_prefixes();
+        if !prefixes.is_empty() {
+            return prefixes.iter().map(|prefix| prefix.to_string()).collect();
+        }
+    }
+}
+
+/// RFC 7313: an enhanced refresh that re-sends an unchanged route must not
+/// re-advertise it to other peers.
+#[tokio::test]
+async fn test_enhanced_refresh_unchanged_not_readvertised() {
+    let mut config = test_config(65001, 1);
+    add_passive_peer(&mut config, "127.0.0.2");
+    add_passive_peer(&mut config, "127.0.0.3");
+    let server = start_test_server(config).await;
+    let mut fake = FakePeer::connect_and_handshake_enhanced_rr(
+        Some("127.0.0.2"),
+        &server,
+        65002,
+        Ipv4Addr::new(2, 2, 2, 2),
+    )
+    .await;
+    poll_peer_established(&server, "127.0.0.2").await;
+    apply_permit_all(&server, "127.0.0.2").await;
+    let mut observer = FakePeer::connect_and_handshake(
+        Some("127.0.0.3"),
+        &server,
+        65003,
+        Ipv4Addr::new(3, 3, 3, 3),
+        None,
+    )
+    .await;
+    poll_peer_established(&server, "127.0.0.3").await;
+    apply_permit_all(&server, "127.0.0.3").await;
+
+    fake_announce_prefix(&server, &mut fake, &[24, 10, 0, 1], "10.0.1.0/24").await;
+    assert_eq!(
+        read_announced_prefixes(&mut observer).await,
+        ["10.0.1.0/24"]
+    );
+
+    // BoRR, the same route again, EoRR
+    fake.send_raw(&build_raw_route_refresh(1, 1, 1)).await;
+    let update = build_raw_update(
+        &[],
+        &[
+            &attr_origin_igp(),
+            &attr_as_path_empty(),
+            &attr_next_hop(fake.address.parse().unwrap()),
+            &attr_local_pref(100),
+        ],
+        &[24, 10, 0, 1],
+        None,
+    );
+    fake.send_raw(&update).await;
+    fake.send_raw(&build_raw_route_refresh(1, 2, 1)).await;
+
+    // A new route marks the end: it must be the next thing the observer sees.
+    fake_announce_prefix(&server, &mut fake, &[24, 10, 0, 9], "10.0.9.0/24").await;
+    assert_eq!(
+        read_announced_prefixes(&mut observer).await,
+        ["10.0.9.0/24"]
+    );
+}
