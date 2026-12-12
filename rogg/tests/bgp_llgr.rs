@@ -19,9 +19,13 @@ pub use utils::*;
 
 use rogg::bgp::grpc::proto::{
     AfiSafi as ProtoAfiSafi, BgpState, GracefulRestartConfig, ListRoutesRequest,
-    LlgrConfig as ProtoLlgrConfig, SessionConfig,
+    LlgrConfig as ProtoLlgrConfig, Route, RpkiValidation, SessionConfig,
 };
+use rogg::bgp::rpki::vrp::Vrp;
+use rogg::conf::bgp::RpkiCacheConfig;
+use rogg::net::{IpNetwork, Ipv4Net};
 use std::net::Ipv4Addr;
+use utils::rtr::FakeTcpCache;
 
 const LLGR_STALE: u32 = 0xFFFF0006;
 const NO_LLGR: u32 = 0xFFFF0007;
@@ -35,6 +39,17 @@ async fn setup_llgr_server(
     peer_ip: &str,
 ) -> TestServer {
     let server = start_test_server(test_config(65001, 1)).await;
+    add_llgr_peer(&server, gr_restart_time, llgr, peer_ip).await;
+    server
+}
+
+/// Helper: add a passive peer configured for GR + LLGR.
+async fn add_llgr_peer(
+    server: &TestServer,
+    gr_restart_time: u16,
+    llgr: Option<ProtoLlgrConfig>,
+    peer_ip: &str,
+) {
     server
         .client
         .add_peer(
@@ -52,7 +67,6 @@ async fn setup_llgr_server(
         )
         .await
         .unwrap();
-    server
 }
 
 /// Helper: LLGR config for a single unicast family (AFI 1 = IPv4, 2 = IPv6).
@@ -813,4 +827,129 @@ async fn test_disable_peer_flushes_stale_routes() {
         )
         .await;
     }
+}
+
+/// RFC 9494 Section 4.3: an RPKI update during the LLGR phase keeps the
+/// stale paths LLGR_STALE and doesn't bring back NO_LLGR paths.
+#[tokio::test]
+async fn test_llgr_survives_vrp_update() {
+    let mut cache = FakeTcpCache::listen().await;
+    let mut config = test_config(65001, 1);
+    config.rpki_caches = vec![RpkiCacheConfig {
+        address: cache.address(),
+        ..Default::default()
+    }];
+    let server = start_test_server(config).await;
+    cache.accept().await;
+    cache.read_reset_query().await;
+    cache.send_vrps(&[]).await;
+
+    add_llgr_peer(&server, 1, llgr_config(1, 600), "127.0.0.2").await;
+    let mut fake = FakePeer::connect_and_handshake_llgr(
+        Some("127.0.0.2"),
+        &server,
+        65002,
+        Ipv4Addr::new(2, 2, 2, 2),
+        1,
+        600,
+    )
+    .await;
+    poll_peer_established(&server, "127.0.0.2").await;
+    apply_import_accept_all(&server, "127.0.0.2").await;
+
+    // Alternate path for 10.1.0.0/24 with a longer AS_PATH.
+    let mut alt = connect_fake_peer(&server, "127.0.0.3", 65003).await;
+    apply_import_accept_all(&server, "127.0.0.3").await;
+    alt.send_raw(&build_raw_update(
+        &[],
+        &[
+            &attr_origin_igp(),
+            &attr_as_path_4byte(vec![65003, 65010]),
+            &attr_next_hop(Ipv4Addr::new(127, 0, 0, 3)),
+        ],
+        &[24, 10, 1, 0],
+        None,
+    ))
+    .await;
+
+    // 10.0.0.0/24 clean, 10.1.0.0/24 with NO_LLGR.
+    let origin = attr_origin_igp();
+    let as_path = attr_as_path_2byte(vec![65002]);
+    let next_hop = attr_next_hop(Ipv4Addr::new(127, 0, 0, 2));
+    let no_llgr = attr_communities(&[NO_LLGR]);
+    fake.send_raw(&build_raw_update(
+        &[],
+        &[&origin, &as_path, &next_hop],
+        &[24, 10, 0, 0],
+        None,
+    ))
+    .await;
+    fake.send_raw(&build_raw_update(
+        &[],
+        &[&origin, &as_path, &next_hop, &no_llgr],
+        &[24, 10, 1, 0],
+        None,
+    ))
+    .await;
+
+    let list = || async {
+        server
+            .client
+            .list_routes(ListRoutesRequest::default())
+            .await
+            .unwrap_or_default()
+    };
+    let find = |routes: &[Route], prefix: &str| {
+        routes
+            .iter()
+            .find(|r| route_has_prefix(r, prefix))
+            .map(|r| r.paths.clone())
+            .unwrap_or_default()
+    };
+    poll_until(
+        || async {
+            let routes = list().await;
+            find(&routes, "10.0.0.0/24").len() == 1 && find(&routes, "10.1.0.0/24").len() == 2
+        },
+        "Timeout waiting for routes",
+    )
+    .await;
+
+    // GR expires after 1 s: 10.0.0.0/24 gets LLGR_STALE, the NO_LLGR path goes.
+    drop(fake);
+    poll_llgr_stale(&server, "10.0.0.0/24").await;
+    poll_until(
+        || async { find(&list().await, "10.1.0.0/24").len() == 1 },
+        "NO_LLGR path should be removed at the LLGR transition",
+    )
+    .await;
+
+    let vrp = Vrp {
+        prefix: IpNetwork::V4(Ipv4Net {
+            address: Ipv4Addr::new(10, 0, 0, 0),
+            prefix_length: 8,
+        }),
+        max_length: 24,
+        origin_as: 65002,
+    };
+    cache.send_notify().await;
+    cache.read_serial_query().await;
+    cache.send_vrps(&[vrp]).await;
+    poll_until(
+        || async {
+            find(&list().await, "10.0.0.0/24")
+                .iter()
+                .any(|p| p.rpki_validation == RpkiValidation::RpkiValid as i32)
+        },
+        "Timeout waiting for the VRP update",
+    )
+    .await;
+
+    let routes = list().await;
+    let stale = find(&routes, "10.0.0.0/24");
+    assert_eq!(stale.len(), 1);
+    assert!(stale[0].communities.contains(&LLGR_STALE));
+    let alt_only = find(&routes, "10.1.0.0/24");
+    assert_eq!(alt_only.len(), 1);
+    assert_eq!(alt_only[0].peer_address, "127.0.0.3");
 }

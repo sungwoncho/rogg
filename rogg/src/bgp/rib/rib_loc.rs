@@ -114,8 +114,8 @@ fn upsert_path_in_route<A: PathIdAllocator>(
             if existing.rpki_state != path.rpki_state {
                 Arc::make_mut(existing).rpki_state = path.rpki_state;
             }
-            if existing.stale {
-                Arc::make_mut(existing).stale = false;
+            if existing.stale != path.stale {
+                Arc::make_mut(existing).stale = path.stale;
             }
         }
         Some(existing) => {
@@ -1452,6 +1452,26 @@ mod tests {
             loc_rib.get_best_path(&RouteKey::Prefix(prefix)).is_some(),
             "refreshed path should survive EOR sweep"
         );
+    }
+
+    #[test]
+    fn test_stale_same_attrs_upsert() {
+        let peer_ip = test_peer_ip();
+        let key = RouteKey::Prefix(create_test_prefix());
+        let ipv4_uni = AfiSafi::new(Afi::Ipv4, Safi::Unicast);
+
+        // Re-evaluated stale path stays stale; a route sent again clears it.
+        for incoming_stale in [true, false] {
+            let mut loc_rib = LocRib::default();
+            loc_rib.upsert_path(key.clone(), create_test_path(peer_ip, test_bgp_id()));
+            loc_rib.mark_peer_routes_stale(peer_ip, ipv4_uni);
+
+            let path = create_test_path_with(peer_ip, test_bgp_id(), |p| {
+                p.stale = incoming_stale;
+            });
+            loc_rib.upsert_path(key.clone(), path);
+            assert_eq!(loc_rib.get_best_path(&key).unwrap().stale, incoming_stale);
+        }
     }
 
     #[test]
