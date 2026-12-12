@@ -982,6 +982,28 @@ impl BgpServer {
         delta
     }
 
+    /// Re-run import policy on one peer's stored adj-rib-in for the given families.
+    pub(crate) async fn reevaluate_adj_rib_in(&mut self, peer_ip: IpAddr, afi_safis: &[AfiSafi]) {
+        let Some(peer) = self.peers.get(&peer_ip) else {
+            return;
+        };
+        let mut routes = Vec::new();
+        for &afi_safi in afi_safis {
+            for route in peer.adj_rib_in.get_routes(Some(afi_safi)) {
+                for path in &route.paths {
+                    routes.push(RoutePath {
+                        key: route.key.clone(),
+                        path: Arc::clone(path),
+                    });
+                }
+            }
+        }
+        let delta = self.reevaluate_routes(vec![(peer_ip, routes)]);
+        if delta.has_changes() {
+            self.propagate_routes(delta).await;
+        }
+    }
+
     /// Collect adj-rib-in routes for the given prefixes from all peers.
     /// Returns (peer_ip, routes) pairs. Collected upfront so loc_rib can be
     /// mutated separately (borrow splitting).
