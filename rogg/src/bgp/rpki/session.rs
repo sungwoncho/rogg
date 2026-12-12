@@ -32,7 +32,7 @@ use russh::keys::{load_secret_key, PrivateKeyWithHashAlg};
 use russh::ChannelStream;
 use std::collections::HashSet;
 use std::future::pending;
-use std::net::IpAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::os::unix::io::AsRawFd;
 use std::sync::Arc;
 use std::time::Duration;
@@ -75,6 +75,9 @@ pub struct CacheSession {
     refresh_deadline: Instant,
     /// Data expiry deadline. None once expired.
     expire_deadline: Option<Instant>,
+    /// Deadline for the cache to answer the outstanding Reset Query or Serial
+    /// Query, or None when no query is outstanding.
+    answer_deadline: Option<Instant>,
 }
 
 impl CacheSession {
@@ -103,6 +106,7 @@ impl CacheSession {
             pending_withdrawn: HashSet::new(),
             refresh_deadline: Instant::now() + Duration::from_secs(refresh_interval),
             expire_deadline: Some(Instant::now() + Duration::from_secs(expire_interval)),
+            answer_deadline: None,
         }
     }
 
@@ -197,7 +201,6 @@ impl CacheSession {
         }
 
         info!(%addr, "connected to RTR cache");
-        self.reconnect_delay = Duration::from_secs(1);
 
         Ok(stream.into_split())
     }
@@ -205,20 +208,31 @@ impl CacheSession {
     /// Establish an SSH connection to the cache server and request the rpki-rtr subsystem.
     ///
     /// Returns the channel stream split into read/write halves plus the SSH handle.
-    /// The handle must be kept alive for the channel to function.
-    async fn connect_ssh(
-        &mut self,
-        ssh: &SshTransport,
-    ) -> Result<
-        (
-            tokio_io::ReadHalf<ChannelStream<Msg>>,
-            tokio_io::WriteHalf<ChannelStream<Msg>>,
-            Handle<SshHandler>,
-        ),
-        SessionResult,
-    > {
+    /// The handle must be kept alive for the channel to function. Setup times
+    /// out after the Retry Interval.
+    async fn connect_ssh(&mut self, ssh: &SshTransport) -> Result<SshStream, SessionResult> {
         let addr = self.config.addr;
+        let timeout = self.retry_timeout();
 
+        tokio::select! {
+            result = time::timeout(timeout, Self::ssh_setup(addr, ssh)) => match result {
+                Ok(result) => result,
+                Err(_) => {
+                    warn!(%addr, ?timeout, "SSH setup timed out");
+                    Err(SessionResult::Disconnected)
+                }
+            },
+            _ = expire_sleep(self.expire_deadline) => {
+                self.expire();
+                Err(SessionResult::Disconnected)
+            }
+            _ = &mut self.shutdown_rx => Err(SessionResult::Shutdown),
+        }
+    }
+
+    /// Connect to the cache over SSH, authenticate and request the rpki-rtr
+    /// subsystem.
+    async fn ssh_setup(addr: SocketAddr, ssh: &SshTransport) -> Result<SshStream, SessionResult> {
         // Load private key from file.
         let key = match load_secret_key(&ssh.private_key_file, None) {
             Ok(key) => Arc::new(key),
@@ -242,22 +256,11 @@ impl CacheSession {
         };
 
         // Connect via SSH.
-        let mut handle = tokio::select! {
-            result = client::connect(Arc::new(config), addr, handler) => {
-                match result {
-                    Ok(handle) => handle,
-                    Err(err) => {
-                        warn!(%addr, %err, "SSH connect failed");
-                        return Err(SessionResult::Disconnected);
-                    }
-                }
-            }
-            _ = expire_sleep(self.expire_deadline) => {
-                self.expire();
+        let mut handle = match client::connect(Arc::new(config), addr, handler).await {
+            Ok(handle) => handle,
+            Err(err) => {
+                warn!(%addr, %err, "SSH connect failed");
                 return Err(SessionResult::Disconnected);
-            }
-            _ = &mut self.shutdown_rx => {
-                return Err(SessionResult::Shutdown);
             }
         };
 
@@ -304,8 +307,6 @@ impl CacheSession {
         let (reader, writer) = tokio_io::split(stream);
 
         info!(%addr, "connected to RTR cache via SSH");
-        self.reconnect_delay = Duration::from_secs(1);
-
         Ok((reader, writer, handle))
     }
 
@@ -320,13 +321,12 @@ impl CacheSession {
 
         // Send initial query
         let query = self.build_query();
-        if let Err(err) = writer.write_all(&query.serialize()).await {
+        if let Err(err) = self.send_query(&mut writer, query).await {
             warn!(%addr, %err, "failed to send initial query");
             return SessionResult::Disconnected;
         }
 
         let mut rtr_reader = RtrReader::new(reader);
-        self.syncing = false;
         self.refresh_deadline = Instant::now() + Duration::from_secs(self.refresh_interval);
 
         loop {
@@ -334,6 +334,10 @@ impl CacheSession {
                 result = rtr_reader.next_message() => {
                     match result {
                         Ok(msg) => {
+                            // Each PDU of the answer restarts the wait.
+                            if self.answer_deadline.is_some() {
+                                self.answer_deadline = Some(self.next_answer_deadline());
+                            }
                             if let Some(result) = self.handle_message(msg, &mut writer).await {
                                 return result;
                             }
@@ -371,11 +375,10 @@ impl CacheSession {
                             Message::ResetQuery(ResetQuery)
                         }
                     };
-                    if let Err(err) = writer.write_all(&query.serialize()).await {
+                    if let Err(err) = self.send_query(&mut writer, query).await {
                         warn!(%addr, %err, "failed to send refresh query");
                         return SessionResult::Disconnected;
                     }
-                    self.syncing = false;
                     self.refresh_deadline = Instant::now() + Duration::from_secs(self.refresh_interval);
                 }
 
@@ -383,10 +386,21 @@ impl CacheSession {
                 _ = expire_sleep(self.expire_deadline) => {
                     self.expire();
                     let query = self.build_query();
-                    if let Err(err) = writer.write_all(&query.serialize()).await {
+                    if let Err(err) = self.send_query(&mut writer, query).await {
                         warn!(%addr, %err, "failed to send query after expiry");
                         return SessionResult::Disconnected;
                     }
+                }
+
+                // RFC 8210 Section 6: unanswered within the Retry Interval,
+                // the query failed. Retry on a new connection.
+                _ = time::sleep_until(self.answer_deadline.unwrap_or_else(Instant::now)),
+                    if self.answer_deadline.is_some() =>
+                {
+                    warn!(%addr, retry_interval = self.retry_interval,
+                          "cache did not answer query, reconnecting");
+                    self.answer_deadline = None;
+                    return SessionResult::Disconnected;
                 }
 
                 _ = &mut self.shutdown_rx => {
@@ -394,6 +408,27 @@ impl CacheSession {
                 }
             }
         }
+    }
+
+    /// Send a Reset Query or Serial Query and start waiting for its answer.
+    async fn send_query<W: AsyncWriteExt + Unpin>(
+        &mut self,
+        writer: &mut W,
+        query: Message,
+    ) -> std::io::Result<()> {
+        writer.write_all(&query.serialize()).await?;
+        self.syncing = false;
+        self.answer_deadline = Some(self.next_answer_deadline());
+        Ok(())
+    }
+
+    fn next_answer_deadline(&self) -> Instant {
+        Instant::now() + self.retry_timeout()
+    }
+
+    /// Retry Interval, at least 1 second (RFC 8210 Section 6).
+    fn retry_timeout(&self) -> Duration {
+        Duration::from_secs(self.retry_interval.max(1))
     }
 
     /// Build the initial RTR query message.
@@ -469,12 +504,11 @@ impl CacheSession {
         }
 
         let query = self.build_query();
-        if let Err(err) = writer.write_all(&query.serialize()).await {
+        if let Err(err) = self.send_query(writer, query).await {
             warn!(%addr, %err, "failed to send query after serial notify");
             self.reset_session();
             return Some(SessionResult::Disconnected);
         }
-        self.syncing = false;
         None
     }
 
@@ -610,6 +644,9 @@ impl CacheSession {
                 .await;
         }
         self.syncing = false;
+        self.answer_deadline = None;
+        // Reset the backoff only after a sync, not on connect.
+        self.reconnect_delay = Duration::from_secs(1);
 
         let (refresh, retry, expire) = eod.get_timers();
         self.refresh_interval = self.config.refresh_interval.unwrap_or(refresh);
@@ -659,6 +696,7 @@ impl CacheSession {
                 // RFC 8210 Section 8.4: retry with Reset Queries.
                 self.reset_session();
                 self.refresh_deadline = Instant::now() + Duration::from_secs(self.retry_interval);
+                self.answer_deadline = None;
                 None
             }
             _ => {
@@ -685,11 +723,10 @@ impl CacheSession {
         self.reset_session();
 
         let query = Message::ResetQuery(ResetQuery);
-        if let Err(err) = writer.write_all(&query.serialize()).await {
+        if let Err(err) = self.send_query(writer, query).await {
             warn!(%addr, %err, "failed to send reset query after cache reset");
             return Some(SessionResult::Disconnected);
         }
-        self.syncing = false;
         None
     }
 
@@ -781,6 +818,14 @@ fn make_ip_network(addr: IpAddr, prefix_len: u8) -> Option<IpNetwork> {
         }
     }
 }
+
+/// Read and write halves of the rpki-rtr channel, plus the SSH handle that
+/// keeps the channel open.
+type SshStream = (
+    tokio_io::ReadHalf<ChannelStream<Msg>>,
+    tokio_io::WriteHalf<ChannelStream<Msg>>,
+    Handle<SshHandler>,
+);
 
 /// SSH client handler for RTR cache connections.
 ///
