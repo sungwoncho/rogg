@@ -13,13 +13,15 @@
 // limitations under the License.
 
 use super::fsm::{BgpState, FsmEvent};
-use super::{Peer, PeerError, PeerOp, TcpConnection};
+use super::state_connect::INITIAL_HOLD_TIME;
+use super::{GrCandidate, Peer, PeerError, PeerOp, TcpConnection};
 use crate::bgp::log::{debug, error, info};
 use crate::bgp::metrics;
 use crate::bgp::server::ops::ServerOp;
 use crate::bgp::server::AdminState;
 use crate::bgp::types::PeerDownReason;
 use crate::bgp::wire::msg::{BgpMessage, Message, PRE_OPEN_FORMAT};
+use crate::bgp::wire::msg_keepalive::KeepaliveMessage;
 use crate::bgp::wire::msg_notification::{BgpError, CeaseSubcode, NotificationMessage};
 use crate::bgp::wire::msg_open::OpenMessage;
 use crate::bgp::wire::utils::ParserError;
@@ -301,19 +303,89 @@ impl Peer {
                     Self::reject_connection(tcp_tx, tcp_rx);
                     return false;
                 }
-                // RFC 4724: reconnect from a restarting peer. Drop the old
-                // session without NOTIFICATION so routes are preserved,
-                // adopt the new connection.
-                info!(peer_ip = %self.addr, "GR reconnection: adopting new connection");
-                self.disconnect(false, PeerDownReason::RemoteNoNotification);
-                // Established + TcpConnectionConfirmed with GR -> Connect;
-                // the attached connection goes straight to OPEN there.
-                self.try_process_event(&FsmEvent::TcpConnectionConfirmed)
-                    .await;
-                self.conn = Some(TcpConnection::new(tcp_tx, tcp_rx));
-                self.conn_dialed = false;
-                true
+                // RFC 4724: possibly a restarting peer. Keep the session
+                // until the peer completes OPEN + KEEPALIVE on the new
+                // connection; a collision loser closes it before that.
+                info!(peer_ip = %self.addr, "GR reconnection: holding new connection");
+                let mut conn = TcpConnection::new(tcp_tx, tcp_rx);
+                let sent_open = self.build_open_message();
+                if let Err(e) = conn.tx.write_all(&sent_open.serialize()).await {
+                    debug!(peer_ip = %self.addr, error = %e, "dropping new connection: OPEN not sent");
+                    return false;
+                }
+                self.statistics.open_sent += 1;
+                self.conn_pending = Some(conn);
+                self.gr_candidate = Some(GrCandidate {
+                    sent_open,
+                    received_open: None,
+                });
+                false
             }
+        }
+    }
+
+    /// Handle a message on the GR reconnect candidate: its OPEN, then a
+    /// KEEPALIVE, adopts it. Anything else drops it and keeps the session.
+    pub(super) async fn handle_gr_candidate_msg(
+        &mut self,
+        result: Option<Result<Vec<u8>, ParserError>>,
+    ) {
+        let message = match &result {
+            Some(Ok(bytes)) => Self::parse_bgp_message(bytes, PRE_OPEN_FORMAT).ok(),
+            _ => None,
+        };
+        let open_received = self
+            .gr_candidate
+            .as_ref()
+            .is_some_and(|c| c.received_open.is_some());
+        match (message, open_received) {
+            (Some(BgpMessage::Open(open)), false) => {
+                if let Some(candidate) = &mut self.gr_candidate {
+                    candidate.received_open = Some(open);
+                }
+            }
+            (Some(BgpMessage::Keepalive(_)), true) => self.adopt_gr_candidate().await,
+            (message, _) => {
+                info!(peer_ip = %self.addr, ?message, "dropping new connection: GR reconnect not completed");
+                self.conn_pending = None;
+                self.gr_candidate = None;
+            }
+        }
+    }
+
+    /// Drop the session without NOTIFICATION so its routes are kept as stale
+    /// (RFC 4724) and continue on the candidate, whose OPEN exchange is done.
+    async fn adopt_gr_candidate(&mut self) {
+        let (Some(conn), Some(candidate)) = (self.conn_pending.take(), self.gr_candidate.take())
+        else {
+            return;
+        };
+        let Some(open) = candidate.received_open else {
+            return;
+        };
+        info!(peer_ip = %self.addr, "GR reconnection: adopting new connection");
+        self.disconnect(false, PeerDownReason::RemoteNoNotification);
+        // Established + TcpConnectionConfirmed with GR -> Connect
+        self.try_process_event(&FsmEvent::TcpConnectionConfirmed)
+            .await;
+        self.conn = Some(conn);
+        self.conn_dialed = false;
+        // Connect -> OpenSent without sending OPEN again
+        self.fsm.timers.stop_connect_retry();
+        self.fsm.handle_event(&FsmEvent::TcpConnectionConfirmed);
+        self.fsm.timers.set_initial_hold_time(INITIAL_HOLD_TIME);
+        self.fsm.timers.start_hold_timer();
+        self.sent_open = Some(candidate.sent_open);
+        self.notify_state_change();
+        if let Err(e) = self.handle_received_message(BgpMessage::Open(open)).await {
+            error!(peer_ip = %self.addr, error = %e, "error processing OPEN on new connection");
+            self.disconnect(true, PeerDownReason::RemoteNoNotification);
+            return;
+        }
+        if self.fsm.state() == BgpState::OpenConfirm {
+            let _ = self
+                .handle_received_message(BgpMessage::Keepalive(KeepaliveMessage {}))
+                .await;
         }
     }
 
@@ -671,6 +743,7 @@ pub(super) mod tests {
             convergence_reported: HashSet::new(),
             conn: Some(TcpConnection::new(tcp_tx, tcp_rx)),
             conn_pending: None,
+            gr_candidate: None,
             conn_dialed: false,
             asn: Some(65001),
             bgp_id: Some(std::net::Ipv4Addr::new(10, 0, 0, 1)),

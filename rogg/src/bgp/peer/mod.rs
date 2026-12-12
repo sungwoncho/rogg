@@ -456,6 +456,15 @@ struct TcpConnection {
     read_task: JoinHandle<()>,
 }
 
+/// A new connection from the peer while Established with GR (RFC 4724),
+/// held in `conn_pending` until the peer finishes OPEN + KEEPALIVE on it.
+struct GrCandidate {
+    /// OPEN we sent on the candidate.
+    sent_open: OpenMessage,
+    /// OPEN the peer sent on the candidate.
+    received_open: Option<OpenMessage>,
+}
+
 impl Drop for TcpConnection {
     fn drop(&mut self) {
         // Abort read task when connection is dropped
@@ -517,6 +526,8 @@ pub struct Peer {
     /// connection held while `conn` is one we dialed. The peer's first OPEN on
     /// either connection resolves it. None outside a collision.
     conn_pending: Option<TcpConnection>,
+    /// Set while `conn_pending` is a GR reconnect candidate.
+    gr_candidate: Option<GrCandidate>,
     /// True if `conn` was initiated by us (dialed), false if accepted.
     conn_dialed: bool,
     peer_rx: mpsc::UnboundedReceiver<PeerOp>,
@@ -574,6 +585,7 @@ impl Peer {
             fsm: Fsm::new(config.delay_open_time(), config.passive_mode),
             conn: None,
             conn_pending: None,
+            gr_candidate: None,
             conn_dialed: false,
             asn: None,
             bgp_id: None,
@@ -704,6 +716,12 @@ impl Peer {
     /// the server drops the routes GR would have kept.
     fn set_manually_stopped(&mut self) {
         self.manually_stopped = true;
+        self.cancel_gr_restart_timer();
+    }
+
+    /// Abort the GR restart timer. Stale routes then wait for End-of-RIB
+    /// (RFC 4724 Section 4.2).
+    pub(super) fn cancel_gr_restart_timer(&mut self) {
         if let Some(timer) = self
             .gr_state
             .as_mut()
@@ -804,6 +822,7 @@ impl Peer {
 
         self.conn = None;
         self.conn_pending = None;
+        self.gr_candidate = None;
         self.conn_dialed = false;
         self.established_at = None;
         // MRAI state belongs to the session (RFC 4271 Section 8.2.2).
@@ -1133,6 +1152,7 @@ pub mod test_helpers {
             fsm: Fsm::with_state(state, false),
             conn: Some(TcpConnection::new(tcp_tx, tcp_rx)),
             conn_pending: None,
+            gr_candidate: None,
             conn_dialed: false,
             asn: Some(65001),
             bgp_id: Some(std::net::Ipv4Addr::new(10, 0, 0, 1)),

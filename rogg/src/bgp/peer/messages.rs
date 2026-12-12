@@ -240,7 +240,7 @@ impl Peer {
         self.local_config.asn > remote_asn
     }
 
-    fn build_open_message(&self) -> OpenMessage {
+    pub(super) fn build_open_message(&self) -> OpenMessage {
         if self.capabilities_suppressed {
             // RFC 5492: peer rejected capabilities, send bare OPEN.
             OpenMessage::new(
@@ -664,6 +664,8 @@ impl Peer {
                           "ignoring BoRR received before EoR (RFC 7313)");
                     return;
                 }
+                // Routes received before BoRR must be marked stale by it.
+                self.flush_pending_routes();
                 let _ = self.server_tx.send(ServerOp::RouteRefreshBoRR {
                     peer_ip: self.addr,
                     afi,

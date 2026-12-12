@@ -143,6 +143,8 @@ impl Peer {
                 }
             };
 
+            let candidate_rx = self.conn_pending.as_mut().map(|p| &mut p.msg_rx);
+
             // RFC 4271 Section 9.2.1.1: send the queue once MRAI allows
             let next_send_time = if !self.send_queue.is_empty() {
                 Some(
@@ -207,6 +209,10 @@ impl Peer {
                             return false;
                         }
                     }
+                }
+
+                result = async { match candidate_rx { Some(rx) => rx.recv().await, None => std::future::pending().await } } => {
+                    self.handle_gr_candidate_msg(result).await;
                 }
 
                 Some(msg) = self.peer_rx.recv() => {
