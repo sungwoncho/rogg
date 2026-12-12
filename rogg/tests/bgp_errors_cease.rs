@@ -22,6 +22,11 @@ use rogg::bgp::grpc::proto::{
     MaxPrefixSetting, Peer, RemoveRouteRequest, SessionConfig,
 };
 use rogg::bgp::wire::msg_notification::{BgpError, CeaseSubcode};
+use rogg::conf::bgp::{
+    MaxPrefixAction as ConfMaxPrefixAction, MaxPrefixSetting as ConfMaxPrefixSetting,
+    PeerConfig as ConfPeerConfig,
+};
+use std::collections::BTreeSet;
 use std::net::Ipv4Addr;
 use tokio::io::AsyncReadExt;
 use tokio::time::timeout;
@@ -330,6 +335,117 @@ async fn test_max_prefix_over_limit_keeps_accepted_prefixes() {
             "Test case {}: peer should remain established",
             name
         );
+    }
+}
+
+/// Routes we treat as withdraw (AS_PATH loop, RFC 4271 Section 9.1.2;
+/// CLUSTER_LIST loop, RFC 4456 Section 8) don't count toward max-prefix.
+#[tokio::test]
+async fn test_max_prefix_ignores_looped_routes() {
+    // (name, peer ASN, looped attrs)
+    let test_cases: Vec<(&str, u32, Vec<Vec<u8>>)> = vec![
+        (
+            "ebgp_as_loop",
+            65002,
+            vec![
+                attr_origin_igp(),
+                attr_as_path_4byte(vec![65002, 65001]),
+                attr_next_hop(Ipv4Addr::new(127, 0, 0, 2)),
+            ],
+        ),
+        (
+            "ibgp_cluster_loop",
+            65001,
+            vec![
+                attr_origin_igp(),
+                attr_as_path_empty(),
+                attr_next_hop(Ipv4Addr::new(127, 0, 0, 2)),
+                attr_originator_id(Ipv4Addr::new(9, 9, 9, 9)),
+                attr_cluster_list(&[Ipv4Addr::new(1, 1, 1, 1)]),
+            ],
+        ),
+    ];
+
+    for (name, peer_asn, looped_attrs) in test_cases {
+        let mut config = test_config(65001, 1);
+        config
+            .insert_peer(ConfPeerConfig {
+                address: "127.0.0.2".to_string(),
+                passive_mode: true,
+                max_prefix: Some(ConfMaxPrefixSetting {
+                    limit: 2,
+                    action: ConfMaxPrefixAction::Terminate,
+                }),
+                ..Default::default()
+            })
+            .unwrap();
+        let server = start_test_server_in_memory(config).await;
+        apply_permit_all(&server, "127.0.0.2").await;
+        let mut peer = FakePeer::connect_and_handshake(
+            Some("127.0.0.2"),
+            &server,
+            peer_asn,
+            Ipv4Addr::new(2, 2, 2, 2),
+            Some(vec![build_capability_4byte_asn(peer_asn)]),
+        )
+        .await;
+
+        // 3 looped prefixes, then 2 valid ones: only the valid ones count
+        let looped: Vec<&[u8]> = looped_attrs.iter().map(|attr| attr.as_slice()).collect();
+        peer.send_raw(&build_raw_update(
+            &[],
+            &looped,
+            &[24, 10, 9, 1, 24, 10, 9, 2, 24, 10, 9, 3],
+            None,
+        ))
+        .await;
+        let valid_path = if peer_asn == 65001 {
+            attr_as_path_empty()
+        } else {
+            attr_as_path_4byte(vec![peer_asn])
+        };
+        peer.send_raw(&build_raw_update(
+            &[],
+            &[
+                &attr_origin_igp(),
+                &valid_path,
+                &attr_next_hop(Ipv4Addr::new(127, 0, 0, 2)),
+            ],
+            &[24, 10, 0, 1, 24, 10, 0, 2],
+            None,
+        ))
+        .await;
+
+        let expected: BTreeSet<String> = ["10.0.1.0/24", "10.0.2.0/24"]
+            .iter()
+            .map(|prefix| prefix.to_string())
+            .collect();
+        poll_until(
+            || async {
+                server
+                    .client
+                    .list_routes(ListRoutesRequest::default())
+                    .await
+                    .is_ok_and(|routes| {
+                        routes
+                            .iter()
+                            .map(|route| route_prefix(route).to_string())
+                            .collect::<BTreeSet<_>>()
+                            == expected
+                    })
+            },
+            &format!("Test case {}: valid routes not installed", name),
+        )
+        .await;
+        poll_peer_stats(
+            &server,
+            "127.0.0.2",
+            ExpectedStats {
+                notification_sent: Some(0),
+                ..Default::default()
+            },
+        )
+        .await;
     }
 }
 
