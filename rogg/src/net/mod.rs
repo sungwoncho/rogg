@@ -38,6 +38,8 @@ pub use linux::apply_tcp_md5;
 
 #[cfg(target_os = "freebsd")]
 pub use bsd::remove_tcp_md5;
+#[cfg(target_os = "linux")]
+pub use linux::remove_tcp_md5;
 
 #[cfg(target_os = "freebsd")]
 pub use bsd::set_ttl_max;

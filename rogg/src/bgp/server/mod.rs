@@ -47,7 +47,7 @@ use crate::conf::language_bgp::OriginateRoute;
 use crate::net::apply_gtsm;
 #[cfg(any(target_os = "linux", target_os = "freebsd"))]
 use crate::net::apply_tcp_md5;
-#[cfg(target_os = "freebsd")]
+#[cfg(any(target_os = "linux", target_os = "freebsd"))]
 use crate::net::remove_tcp_md5;
 #[cfg(any(target_os = "linux", target_os = "freebsd"))]
 use crate::net::set_ttl_max;
@@ -1262,7 +1262,7 @@ impl BgpServer {
             });
         }
 
-        #[cfg(target_os = "freebsd")]
+        #[cfg(any(target_os = "linux", target_os = "freebsd"))]
         if let (Some(fd), Some(cfg)) = (self.listener_fd, self.config.find_peer(peer_ip)) {
             if cfg.md5_key_file.is_some() {
                 if let Err(e) = remove_tcp_md5(fd, peer_ip) {
