@@ -115,7 +115,11 @@ pub(super) fn validate_attribute_length(
     Ok(())
 }
 
-pub(super) fn validate_well_known_mandatory_attributes(path_attributes: &[PathAttribute]) -> bool {
+/// `has_classic_nlri`: whether the classic NLRI field holds routes.
+pub(super) fn validate_well_known_mandatory_attributes(
+    path_attributes: &[PathAttribute],
+    has_classic_nlri: bool,
+) -> bool {
     let has_origin = path_attributes
         .iter()
         .any(|attr| matches!(attr.value, PathAttrValue::Origin(_)));
@@ -125,9 +129,6 @@ pub(super) fn validate_well_known_mandatory_attributes(path_attributes: &[PathAt
     let has_next_hop = path_attributes
         .iter()
         .any(|attr| matches!(attr.value, PathAttrValue::NextHop(_)));
-    let has_mp_reach = path_attributes
-        .iter()
-        .any(|attr| matches!(attr.value, PathAttrValue::MpReachNlri(_)));
 
     if !has_origin {
         warn!("missing ORIGIN attribute, treat-as-withdraw per RFC 7606");
@@ -139,9 +140,10 @@ pub(super) fn validate_well_known_mandatory_attributes(path_attributes: &[PathAt
         return false;
     }
 
-    // NEXT_HOP is required UNLESS MP_REACH_NLRI is present
-    if !has_next_hop && !has_mp_reach {
-        warn!("missing NEXT_HOP attribute, treat-as-withdraw per RFC 7606");
+    // RFC 4760 Section 3: NEXT_HOP is required when the classic NLRI field
+    // is not empty, even if MP_REACH_NLRI is present (RFC 7606 Section 3(d)).
+    if !has_next_hop && has_classic_nlri {
+        warn!("missing NEXT_HOP attribute, treat-as-withdraw");
         return false;
     }
 
@@ -242,7 +244,7 @@ fn parse_mp_next_hop(next_hop: &[u8], afi: Afi) -> Result<NextHopAddr, ParserErr
     match afi {
         // RFC 8950: IPv6 next hop for IPv4 NLRI. Length was checked against
         // the negotiated capability.
-        Afi::Ipv4 if next_hop.len() != 4 => parse_ipv6_next_hop(next_hop),
+        Afi::Ipv4 if next_hop.len() != 4 => parse_usable_ipv6_next_hop(next_hop),
         Afi::Ipv4 => {
             let addr = exact::<4>(next_hop)
                 .map(Ipv4Addr::from)
@@ -252,7 +254,7 @@ fn parse_mp_next_hop(next_hop: &[u8], afi: Afi) -> Result<NextHopAddr, ParserErr
             }
             Ok(NextHopAddr::Ipv4(addr))
         }
-        Afi::Ipv6 => parse_ipv6_next_hop(next_hop),
+        Afi::Ipv6 => parse_usable_ipv6_next_hop(next_hop),
         // RFC 9552 Section 5.5: BGP-LS next-hop has no forwarding semantic,
         // so skip unicast validation (e.g. 0.0.0.0 is valid).
         // VPN (SAFI 72) prepends 8-byte all-zero RD: skip it to reach the address.
@@ -271,6 +273,21 @@ fn parse_mp_next_hop(next_hop: &[u8], afi: Afi) -> Result<NextHopAddr, ParserErr
             }
         }
     }
+}
+
+/// Parses an IPv6 next hop and rejects addresses that can't be a host.
+/// Loopback is allowed, as 127/8 is for IPv4.
+fn parse_usable_ipv6_next_hop(next_hop: &[u8]) -> Result<NextHopAddr, ParserError> {
+    let next_hop = parse_ipv6_next_hop(next_hop)?;
+    // RFC 4271 Section 6.3: the next hop must be a usable host address.
+    let global = match next_hop {
+        NextHopAddr::Ipv6(addr) | NextHopAddr::Ipv6WithLinkLocal(addr, _) => addr,
+        NextHopAddr::Ipv4(_) => return Ok(next_hop),
+    };
+    if global.is_unspecified() || global.is_multicast() {
+        return Err(invalid_next_hop());
+    }
+    Ok(next_hop)
 }
 
 /// IPv6 next hop: 16-byte global, or 32-byte global + link-local (RFC 2545).
@@ -2337,6 +2354,69 @@ mod tests {
                 Err(err) => {
                     assert!(!parses, "{name}: unexpected error {err:?}");
                     assert_eq!(err, attribute_length_error(), "{name}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn test_mp_reach_bad_next_hop_len() {
+        // (name, AFI, next hop length)
+        let cases: [(&str, u16, u8); 4] = [
+            ("ipv4 empty", 1, 0),
+            ("ipv4 short", 1, 3),
+            ("ipv6 empty", 2, 0),
+            ("ipv6 ipv4-sized", 2, 4),
+        ];
+        for (name, afi, next_hop_len) in cases {
+            let mut bytes = afi.to_be_bytes().to_vec();
+            bytes.extend([1, next_hop_len]); // SAFI unicast, next hop length
+            bytes.extend(vec![0; usize::from(next_hop_len)]);
+            bytes.push(0); // Reserved
+            let err = read_attr_mp_reach_nlri(&bytes, DEFAULT_FORMAT).unwrap_err();
+            assert_eq!(err, attribute_length_error(), "{name}");
+        }
+    }
+
+    #[test]
+    fn test_mp_reach_ipv6_invalid_next_hop() {
+        let cases: [(&str, [u8; 16]); 2] = [
+            ("::", [0; 16]),
+            (
+                "ff02::5",
+                [0xff, 0x02, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 5],
+            ),
+        ];
+        let enhe_format = MessageFormat {
+            extended_next_hop: AfiSafiMask::NONE.with(&AfiSafi::new(Afi::Ipv4, Safi::Unicast)),
+            ..DEFAULT_FORMAT
+        };
+        // (family, AFI, NLRI, format): IPv6 routes, and IPv4 routes with an
+        // RFC 8950 IPv6 next hop.
+        let families: [(&str, u8, &[u8], MessageFormat); 2] = [
+            (
+                "ipv6",
+                0x02,
+                &[0x20, 0x20, 0x01, 0x0d, 0xb8],
+                DEFAULT_FORMAT,
+            ),
+            ("ipv4", 0x01, &[0x08, 0x0a], enhe_format),
+        ];
+        for (family, afi, nlri, format) in families {
+            for (name, global) in cases {
+                let mut input: Vec<u8> = vec![0x00, afi, 0x01, 0x10];
+                input.extend_from_slice(&global);
+                input.push(0x00); // Reserved
+                input.extend_from_slice(nlri);
+
+                // RFC 4271 Section 6.3: an unusable next hop is an invalid NEXT_HOP attribute.
+                match read_attr_mp_reach_nlri(&input, format) {
+                    Err(ParserError::BgpError { error, .. }) => assert_eq!(
+                        error,
+                        BgpError::UpdateMessageError(UpdateMessageError::InvalidNextHopAttribute),
+                        "{family} {name}"
+                    ),
+                    other => panic!("{family} {name}: {other:?}"),
                 }
             }
         }
