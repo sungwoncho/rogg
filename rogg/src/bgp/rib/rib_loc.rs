@@ -108,28 +108,27 @@ fn upsert_path_in_route<A: PathIdAllocator>(
     path_ids: &mut A,
 ) {
     match route.paths.iter_mut().find(|p| p.matches_remote(&path)) {
-        Some(existing) => {
-            if existing.attrs != path.attrs {
-                Arc::make_mut(&mut path).local_path_id = existing.local_path_id;
-                *existing = path;
-            } else {
-                // Attrs unchanged — update local metadata in place to preserve
-                // Arc identity (ADD-PATH relies on ptr_eq for propagation).
-                if existing.rpki_state != path.rpki_state {
-                    Arc::make_mut(existing).rpki_state = path.rpki_state;
-                }
-                if existing.stale {
-                    Arc::make_mut(existing).stale = false;
-                }
+        Some(existing) if existing.attrs == path.attrs => {
+            // Attrs unchanged — update local metadata in place to preserve
+            // Arc identity (ADD-PATH relies on ptr_eq for propagation).
+            if existing.rpki_state != path.rpki_state {
+                Arc::make_mut(existing).rpki_state = path.rpki_state;
             }
+            if existing.stale {
+                Arc::make_mut(existing).stale = false;
+            }
+        }
+        Some(existing) => {
+            Arc::make_mut(&mut path).local_path_id = existing.local_path_id;
+            *existing = path;
+            rank_paths(&mut route.paths);
         }
         None => {
             Arc::make_mut(&mut path).local_path_id = Some(path_ids.alloc());
             route.paths.push(path);
+            rank_paths(&mut route.paths);
         }
     }
-
-    rank_paths(&mut route.paths);
 }
 
 /// Remove paths matching a predicate from a route. Returns freed local_path_ids.
@@ -140,7 +139,12 @@ fn remove_paths_from_route(route: &mut Route, should_remove: impl Fn(&Path) -> b
         .filter(|p| should_remove(p))
         .filter_map(|p| p.local_path_id)
         .collect();
+    let before = route.paths.len();
     route.paths.retain(|p| !should_remove(p));
+    // Removing a path can change the order of the rest.
+    if route.paths.len() != before {
+        rank_paths(&mut route.paths);
+    }
     freed_path_ids
 }
 
@@ -293,7 +297,7 @@ impl<A: PathIdAllocator> LocRib<A> {
         for pending_route in pending_routes {
             match pending_route {
                 PendingRoute::Withdraw((key, remote_path_id)) => {
-                    info!(route_key = ?key, peer_ip = %peer_ip, "withdrawing route from Loc-RIB");
+                    debug!(route_key = ?key, peer_ip = %peer_ip, "withdrawing route from Loc-RIB");
                     self.remove_peer_path(key, peer_ip, *remote_path_id);
                 }
                 PendingRoute::Announce(RoutePath {
@@ -303,7 +307,7 @@ impl<A: PathIdAllocator> LocRib<A> {
                     let mut path = (**path_arc).clone();
                     if import_policy(key, &mut path) {
                         if self.upsert_path(key.clone(), Arc::new(path)) {
-                            info!(route_key = ?key, peer_ip = %peer_ip, "adding route to Loc-RIB");
+                            debug!(route_key = ?key, peer_ip = %peer_ip, "adding route to Loc-RIB");
                         } else {
                             warn!(route_key = ?key, peer_ip = %peer_ip, "route rejected: max LS entries reached");
                             rejected.insert(key.clone());
@@ -1395,6 +1399,24 @@ mod tests {
     }
 
     #[test]
+    fn test_apply_peer_update_no_per_route_info_logs() {
+        let mut loc_rib = LocRib::default();
+        let peer_ip = test_peer_ip();
+        let key = RouteKey::Prefix(create_test_prefix());
+        let announce = PendingRoute::Announce(RoutePath {
+            key: key.clone(),
+            path: create_test_path(peer_ip, test_bgp_id()),
+        });
+        let withdraw = PendingRoute::Withdraw((key, None));
+
+        for (name, pending) in [("announce", announce), ("withdraw", withdraw)] {
+            let (_, logs) =
+                info_logs(|| loc_rib.apply_peer_update(peer_ip, &[pending], |_, _| true));
+            assert_eq!(logs, "", "{name}");
+        }
+    }
+
+    #[test]
     fn test_stale_cleared_on_replacement() {
         let mut loc_rib = LocRib::default();
         let peer_ip = test_peer_ip();
@@ -2026,6 +2048,25 @@ mod tests {
                 "order {idx}"
             );
         }
+    }
+
+    #[test]
+    fn test_med_best_path_after_removal() {
+        // Ranked C, A, B. Without A, B no longer loses on MED and beats C on BGP ID.
+        let path_a = med_path(1, 3, 100, 10);
+        let path_b = med_path(2, 1, 100, 20);
+        let path_c = med_path(3, 2, 200, 0);
+        let key = RouteKey::Prefix(create_test_prefix());
+        let mut loc_rib = LocRib::with_path_ids(FakeAllocator::new());
+        for path in [&path_a, &path_b, &path_c] {
+            loc_rib.upsert_path(key.clone(), path.clone());
+        }
+        let best = loc_rib.get_best_path(&key).unwrap();
+        assert_eq!(best.source().peer_ip(), path_c.source().peer_ip());
+
+        loc_rib.remove_routes_from_peer(path_a.source().peer_ip().unwrap());
+        let best = loc_rib.get_best_path(&key).unwrap();
+        assert_eq!(best.source().peer_ip(), path_b.source().peer_ip());
     }
 
     #[test]
