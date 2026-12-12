@@ -173,6 +173,37 @@ impl PeerCapabilities {
             .unwrap_or_default()
     }
 
+    /// AFI/SAFIs whose routes are kept when the session drops: the GR
+    /// families plus the LLGR-only ones.
+    pub fn retained_afi_safis(&self) -> Vec<AfiSafi> {
+        let mut retained = self.gr_afi_safis();
+        retained.extend(
+            self.llgr_only_afi_safis()
+                .into_iter()
+                .map(|(afi_safi, _)| afi_safi),
+        );
+        retained
+    }
+
+    /// LLGR families (LLST > 0) missing from the GR capability, with their
+    /// LLST. They skip the GR phase (RFC 9494 Section 4.1).
+    pub fn llgr_only_afi_safis(&self) -> Vec<(AfiSafi, u32)> {
+        if self.graceful_restart.is_none() {
+            return vec![];
+        }
+        let gr = self.gr_afi_safis();
+        self.llgr
+            .as_ref()
+            .map(|cap| {
+                cap.entries
+                    .iter()
+                    .filter(|entry| entry.stale_time > 0 && !gr.contains(&entry.afi_safi))
+                    .map(|entry| (entry.afi_safi, entry.stale_time))
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
     /// Check if ADD-PATH send is negotiated for a specific AFI/SAFI
     pub fn add_path_send_negotiated(&self, afi_safi: &AfiSafi) -> bool {
         self.add_path
@@ -686,13 +717,11 @@ impl Peer {
         }
 
         if let Some(gr_cap) = &self.capabilities.graceful_restart {
-            if gr_cap.afi_safi_list.is_empty() {
-                return false;
-            }
-            if gr_cap.restart_time > 0 {
+            if !gr_cap.afi_safi_list.is_empty() && gr_cap.restart_time > 0 {
                 return true;
             }
-            // RFC 9494 Section 4.2: restart_time=0 with nonzero LLST still preserves routes
+            // RFC 9494 Section 4.2: restart_time=0 or an empty family list
+            // with nonzero LLST still preserves routes
             if let Some(llgr_cap) = &self.capabilities.llgr {
                 return llgr_cap.entries.iter().any(|e| e.stale_time > 0);
             }
@@ -704,6 +733,12 @@ impl Peer {
     /// the server drops the routes GR would have kept.
     fn set_manually_stopped(&mut self) {
         self.manually_stopped = true;
+        self.cancel_gr_restart_timer();
+    }
+
+    /// Abort the GR restart timer. Stale routes then wait for End-of-RIB
+    /// (RFC 4724 Section 4.2).
+    pub(super) fn cancel_gr_restart_timer(&mut self) {
         if let Some(timer) = self
             .gr_state
             .as_mut()
@@ -719,16 +754,22 @@ impl Peer {
             return;
         };
 
-        let restart_time = gr_cap.restart_time;
+        // No GR families: the GR phase is skipped (RFC 9494 Section 4.1)
+        let gr_list = gr_cap.afi_safis();
+        let restart_time = if gr_list.is_empty() {
+            0
+        } else {
+            gr_cap.restart_time
+        };
 
-        // Use the AFI/SAFIs the peer advertised for GR
-        let gr_afi_safis: HashSet<_> = gr_cap.afi_safis().into_iter().collect();
+        let gr_afi_safis: HashSet<_> = self.capabilities.retained_afi_safis().into_iter().collect();
 
         if gr_afi_safis.is_empty() {
             return;
         }
 
-        // RFC 9494: Collect LLGR-capable AFI/SAFIs and their stale times from peer cap
+        // RFC 9494: LLGR stale times of the GR families. LLGR-only families
+        // enter LLGR at disconnect instead.
         let llgr_afi_safis: Vec<(AfiSafi, u32)> = self
             .capabilities
             .llgr
@@ -736,6 +777,7 @@ impl Peer {
             .map(|cap| {
                 cap.entries
                     .iter()
+                    .filter(|entry| gr_list.contains(&entry.afi_safi))
                     .map(|entry| (entry.afi_safi, entry.stale_time))
                     .collect()
             })
@@ -797,7 +839,7 @@ impl Peer {
 
         // RFC 4724: Extract GR AFI/SAFIs if routes should be preserved
         let gr_afi_safis = if self.should_preserve_routes_with_gr(&reason) {
-            self.capabilities.gr_afi_safis()
+            self.capabilities.retained_afi_safis()
         } else {
             vec![]
         };
