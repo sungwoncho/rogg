@@ -664,6 +664,8 @@ impl Peer {
                           "ignoring BoRR received before EoR (RFC 7313)");
                     return;
                 }
+                // Routes received before BoRR must be marked stale by it.
+                self.flush_pending_routes();
                 let _ = self.server_tx.send(ServerOp::RouteRefreshBoRR {
                     peer_ip: self.addr,
                     afi,
@@ -723,6 +725,7 @@ impl Peer {
                     self.send_update(bytes).await?;
                     sent_update = true;
                 }
+                QueuedMessage::EndOfRib(bytes) => self.send_update(bytes).await?,
                 QueuedMessage::RouteRefresh(bytes) => self.send_route_refresh(bytes).await?,
             }
         }
