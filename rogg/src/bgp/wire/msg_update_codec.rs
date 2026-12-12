@@ -115,7 +115,11 @@ pub(super) fn validate_attribute_length(
     Ok(())
 }
 
-pub(super) fn validate_well_known_mandatory_attributes(path_attributes: &[PathAttribute]) -> bool {
+/// `has_classic_nlri`: whether the classic NLRI field holds routes.
+pub(super) fn validate_well_known_mandatory_attributes(
+    path_attributes: &[PathAttribute],
+    has_classic_nlri: bool,
+) -> bool {
     let has_origin = path_attributes
         .iter()
         .any(|attr| matches!(attr.value, PathAttrValue::Origin(_)));
@@ -125,9 +129,6 @@ pub(super) fn validate_well_known_mandatory_attributes(path_attributes: &[PathAt
     let has_next_hop = path_attributes
         .iter()
         .any(|attr| matches!(attr.value, PathAttrValue::NextHop(_)));
-    let has_mp_reach = path_attributes
-        .iter()
-        .any(|attr| matches!(attr.value, PathAttrValue::MpReachNlri(_)));
 
     if !has_origin {
         warn!("missing ORIGIN attribute, treat-as-withdraw per RFC 7606");
@@ -139,9 +140,10 @@ pub(super) fn validate_well_known_mandatory_attributes(path_attributes: &[PathAt
         return false;
     }
 
-    // NEXT_HOP is required UNLESS MP_REACH_NLRI is present
-    if !has_next_hop && !has_mp_reach {
-        warn!("missing NEXT_HOP attribute, treat-as-withdraw per RFC 7606");
+    // RFC 4760 Section 3: NEXT_HOP is required when the classic NLRI field
+    // is not empty, even if MP_REACH_NLRI is present (RFC 7606 Section 3(d)).
+    if !has_next_hop && has_classic_nlri {
+        warn!("missing NEXT_HOP attribute, treat-as-withdraw");
         return false;
     }
 
@@ -988,7 +990,7 @@ pub(super) fn read_path_attribute(
                     attr_hex = %format_bytes_hex(attr_bytes),
                     "attribute flag error per RFC 7606 Section 3(c)"
                 );
-                if attr_type_code == attr_type_code::MP_REACH_NLRI {
+                if is_mp_nlri_attr(attr_type_code) {
                     return Err(err);
                 }
                 let action = match attr_type_code {
@@ -1009,7 +1011,7 @@ pub(super) fn read_path_attribute(
                     attr_hex = %format_bytes_hex(attr_bytes),
                     "malformed attribute length per RFC 7606"
                 );
-                if attr_type_code == attr_type_code::MP_REACH_NLRI {
+                if is_mp_nlri_attr(attr_type_code) {
                     return Err(err);
                 }
                 let malformed_result = PathAttrResult::Malformed(malformed_attr_action(
@@ -1031,8 +1033,8 @@ pub(super) fn read_path_attribute(
             match parse_attr_value(&attr_type, attr_data, format) {
                 Some(value) => value,
                 None => {
-                    // Section 7.11: MP_REACH_NLRI -> session reset
-                    if attr_type_code == attr_type_code::MP_REACH_NLRI {
+                    // RFC 7606 Section 5.3 and 7.11: session reset
+                    if is_mp_nlri_attr(attr_type_code) {
                         return Err(optional_attribute_error(attr_bytes));
                     }
                     let malformed_result = PathAttrResult::Malformed(malformed_attr_action(
@@ -1075,16 +1077,22 @@ pub(super) fn read_path_attribute(
     Ok((PathAttrResult::Parsed(attribute), total_offset as u16))
 }
 
+/// MP_REACH_NLRI or MP_UNREACH_NLRI. Treat-as-withdraw needs their NLRI, so
+/// errors in them reset the session (RFC 7606 Section 5.3).
+fn is_mp_nlri_attr(type_code: u8) -> bool {
+    matches!(
+        type_code,
+        attr_type_code::MP_REACH_NLRI | attr_type_code::MP_UNREACH_NLRI
+    )
+}
+
 /// Record an attribute's type code. Returns false for a duplicate, which is
 /// discarded (RFC 7606 Section 3(g)), and Err for a duplicate MP attribute.
 fn first_of_type(seen_type_codes: &mut HashSet<u8>, type_code: u8) -> Result<bool, ParserError> {
     if seen_type_codes.insert(type_code) {
         return Ok(true);
     }
-    if matches!(
-        type_code,
-        attr_type_code::MP_REACH_NLRI | attr_type_code::MP_UNREACH_NLRI
-    ) {
+    if is_mp_nlri_attr(type_code) {
         return Err(ParserError::BgpError {
             error: BgpError::UpdateMessageError(UpdateMessageError::MalformedAttributeList),
             data: Vec::new(),
@@ -2339,6 +2347,25 @@ mod tests {
                     assert_eq!(err, attribute_length_error(), "{name}");
                 }
             }
+        }
+    }
+
+    #[test]
+    fn test_mp_reach_bad_next_hop_len() {
+        // (name, AFI, next hop length)
+        let cases: [(&str, u16, u8); 4] = [
+            ("ipv4 empty", 1, 0),
+            ("ipv4 short", 1, 3),
+            ("ipv6 empty", 2, 0),
+            ("ipv6 ipv4-sized", 2, 4),
+        ];
+        for (name, afi, next_hop_len) in cases {
+            let mut bytes = afi.to_be_bytes().to_vec();
+            bytes.extend([1, next_hop_len]); // SAFI unicast, next hop length
+            bytes.extend(vec![0; usize::from(next_hop_len)]);
+            bytes.push(0); // Reserved
+            let err = read_attr_mp_reach_nlri(&bytes, DEFAULT_FORMAT).unwrap_err();
+            assert_eq!(err, attribute_length_error(), "{name}");
         }
     }
 
