@@ -587,6 +587,116 @@ async fn test_import_policy_rpki_validation() {
     .await;
 }
 
+/// A route rejected as RPKI Invalid is absent from loc-rib but still in
+/// adj-rib-in. When the ROA that made it invalid is withdrawn, it must be
+/// reconsidered and installed as NotFound.
+#[tokio::test]
+async fn test_rpki_vrp_withdrawal_reconsiders_rejected_route() {
+    let mut cache = FakeTcpCache::listen().await;
+
+    let server1 = start_test_server(BgpConfig {
+        asn: 65001,
+        listen_addr: "127.0.0.1:0".to_string(),
+        router_id: Ipv4Addr::new(1, 1, 1, 1),
+        rpki_caches: vec![RpkiCacheConfig {
+            address: cache.address(),
+            ..Default::default()
+        }],
+        ..Default::default()
+    })
+    .await;
+    let server2 = start_test_server(bgp_config(
+        65002,
+        "127.0.0.2:0",
+        Ipv4Addr::new(2, 2, 2, 2),
+        90,
+    ))
+    .await;
+    let [server2, server1] = chain_servers([server2, server1], PeerConfig::default()).await;
+
+    // VRP 172.16.0.0/12 max /24 AS 65099: 172.16.0.0/24 from AS 65002 is Invalid.
+    let vrp = Vrp {
+        prefix: IpNetwork::V4(Ipv4Net {
+            address: Ipv4Addr::new(172, 16, 0, 0),
+            prefix_length: 12,
+        }),
+        max_length: 24,
+        origin_as: 65099,
+    };
+    cache.accept().await;
+    cache.read_reset_query().await;
+    cache.send_vrps(std::slice::from_ref(&vrp)).await;
+
+    server1
+        .client
+        .add_policy(
+            "reject-invalid".to_string(),
+            vec![
+                StatementConfig {
+                    conditions: Some(ConditionsConfig {
+                        rpki_validation: Some(RpkiValidation::RpkiInvalid.into()),
+                        ..Default::default()
+                    }),
+                    actions: Some(ActionsConfig {
+                        reject: Some(true),
+                        ..Default::default()
+                    }),
+                },
+                StatementConfig {
+                    conditions: None,
+                    actions: Some(ActionsConfig {
+                        accept: Some(true),
+                        ..Default::default()
+                    }),
+                },
+            ],
+        )
+        .await
+        .unwrap();
+    server1
+        .client
+        .set_policy_assignment(
+            server2.address.to_string(),
+            Afi::Ipv4 as u32,
+            Safi::Unicast as u32,
+            "import".to_string(),
+            vec!["reject-invalid".to_string()],
+            None,
+        )
+        .await
+        .unwrap();
+
+    announce_route(
+        &server2,
+        RouteParams::Ip(Box::new(IpRouteParams {
+            prefix: "172.16.0.0/24".to_string(),
+            next_hop: server2.address.to_string(),
+            ..Default::default()
+        })),
+    )
+    .await;
+
+    // Rejected as Invalid: absent from server1's RIB.
+    poll_rib(&[(&server1, vec![])]).await;
+
+    // Withdraw the VRP: the route is now NotFound and must be installed.
+    cache.send_notify().await;
+    cache.read_serial_query().await;
+    cache.send_vrp_withdrawals(std::slice::from_ref(&vrp)).await;
+
+    poll_rib(&[(
+        &server1,
+        vec![expected_route(
+            "172.16.0.0/24",
+            PathParams {
+                rpki_validation: RpkiValidation::RpkiNotFound as i32,
+                ..PathParams::from_peer(&server2)
+            },
+        )],
+    )])
+    .await;
+}
+
 fn rpki_state_ext_community(state: RpkiState) -> ExtendedCommunity {
     let ec = from_rpki_state_community(state.to_u8());
     let bytes = ec.to_be_bytes();
