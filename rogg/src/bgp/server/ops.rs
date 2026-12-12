@@ -19,7 +19,7 @@ use crate::bgp::metrics;
 use crate::bgp::peer::{BgpState, PeerCapabilities, PeerOp, PendingRoute};
 use crate::bgp::policy::{AfiSafiPolicies, PolicyResult};
 use crate::bgp::rib::rib_loc::RouteDelta;
-use crate::bgp::rib::{Path, PathAttrs, RouteKey, RoutePath, DEFAULT_LOCAL_PREF};
+use crate::bgp::rib::{Path, PathAttrs, PeerPaths, RouteKey, RoutePath, DEFAULT_LOCAL_PREF};
 use crate::bgp::rpki::vrp::{Vrp, VrpTable};
 use crate::bgp::types::PeerDownReason;
 use crate::bgp::wire::community;
@@ -358,10 +358,13 @@ impl BgpServer {
         peer.conn.reset();
         peer.adj_rib_out.clear();
         peer.rr_stale_timers.cancel_all();
-        // RFC 4724 Section 4.2: only families in the GR capability are retained
-        for (afi_safi, _) in peer.adj_rib_in.family_counts() {
-            if !gr_afi_safis.contains(&afi_safi) {
-                peer.adj_rib_in.clear_afi_safi(afi_safi);
+        // RFC 4724 Section 4.2: only families in the GR capability are retained.
+        // A session that never got Established leaves both RIBs as they are.
+        if was_established {
+            for (afi_safi, _) in peer.adj_rib_in.family_counts() {
+                if !gr_afi_safis.contains(&afi_safi) {
+                    peer.adj_rib_in.clear_afi_safi(afi_safi);
+                }
             }
         }
         if gr_afi_safis.is_empty() {
@@ -377,7 +380,6 @@ impl BgpServer {
             .map(|peer_info| peer_info.llgr_timers.keys().into_iter().collect())
             .unwrap_or_default();
         let previously_stale: Vec<AfiSafi> = self
-            .loc_rib
             .stale_afi_safis(peer_ip)
             .into_iter()
             .filter(|afi_safi| gr_afi_safis.contains(afi_safi) && !llgr_families.contains(afi_safi))
@@ -532,7 +534,7 @@ impl BgpServer {
     ) {
         info!(%peer_ip, "Graceful Restart timer expired");
 
-        let stale_afi_safis = self.loc_rib.stale_afi_safis(peer_ip);
+        let stale_afi_safis = self.stale_afi_safis(peer_ip);
         // No stale routes left (e.g. removed by DisablePeer): don't start LLGR timers.
         if stale_afi_safis.is_empty() {
             return;
@@ -559,7 +561,7 @@ impl BgpServer {
 
         // GR-only: sweep stale routes immediately. LLGR: transition and schedule expiry.
         let mut delta = self.sweep_stale_routes(peer_ip, &gr);
-        delta.extend(self.loc_rib.apply_llgr(peer_ip, &llgr));
+        delta.extend(self.apply_llgr_routes(peer_ip, &llgr));
 
         if let Some(peer_info) = self.peers.get_mut(&peer_ip) {
             for (afi_safi, llst) in llgr_map {
@@ -584,20 +586,40 @@ impl BgpServer {
         self.propagate_routes(delta).await;
     }
 
-    /// Mark the peer's paths for the AFI/SAFI stale in Loc-RIB and Adj-RIB-In.
+    /// Mark the peer's paths for the AFI/SAFI stale. Stale state lives in
+    /// Adj-RIB-In only.
     fn mark_stale_routes(&mut self, peer_ip: IpAddr, afi_safi: AfiSafi) -> usize {
-        if let Some(peer) = self.peers.get_mut(&peer_ip) {
-            peer.adj_rib_in.mark_stale(afi_safi);
-        }
-        self.loc_rib.mark_peer_routes_stale(peer_ip, afi_safi)
+        self.peers
+            .get_mut(&peer_ip)
+            .map_or(0, |peer| peer.adj_rib_in.mark_stale(afi_safi))
     }
 
-    /// Remove the peer's stale paths for the AFI/SAFIs from Loc-RIB and Adj-RIB-In.
+    /// Remove the peer's stale paths for the AFI/SAFIs from Adj-RIB-In, then
+    /// from Loc-RIB.
     fn sweep_stale_routes(&mut self, peer_ip: IpAddr, afi_safis: &[AfiSafi]) -> RouteDelta {
-        if let Some(peer) = self.peers.get_mut(&peer_ip) {
-            peer.adj_rib_in.sweep_stale(afi_safis);
-        }
-        self.loc_rib.remove_peer_routes_stale(peer_ip, afi_safis)
+        let Some(peer) = self.peers.get_mut(&peer_ip) else {
+            return RouteDelta::new();
+        };
+        let removed = peer.adj_rib_in.sweep_stale(afi_safis);
+        self.loc_rib.remove_peer_paths(peer_ip, &removed)
+    }
+
+    /// RFC 9494: move the peer's stale paths for the AFI/SAFIs to the LLGR
+    /// phase in Adj-RIB-In, then in Loc-RIB.
+    fn apply_llgr_routes(&mut self, peer_ip: IpAddr, afi_safis: &[AfiSafi]) -> RouteDelta {
+        let Some(peer) = self.peers.get_mut(&peer_ip) else {
+            return RouteDelta::new();
+        };
+        let stale = peer.adj_rib_in.apply_llgr(afi_safis);
+        self.loc_rib.apply_llgr(peer_ip, &stale)
+    }
+
+    /// Families with stale paths from the peer.
+    fn stale_afi_safis(&self, peer_ip: IpAddr) -> HashSet<AfiSafi> {
+        self.peers
+            .get(&peer_ip)
+            .map(|peer| peer.adj_rib_in.stale_afi_safis())
+            .unwrap_or_default()
     }
 
     /// Sweep stale routes on reconnect (GR + LLGR) and propagate.
@@ -610,7 +632,7 @@ impl BgpServer {
     /// RFC 4724 Section 4.2: Sweep stale routes where F-bit=0,
     /// AFI/SAFI is absent from GR cap, or no GR cap at all.
     fn sweep_gr_stale(&mut self, peer_ip: IpAddr, capabilities: &PeerCapabilities) -> RouteDelta {
-        let stale = self.loc_rib.stale_afi_safis(peer_ip);
+        let stale = self.stale_afi_safis(peer_ip);
         let to_clear: Vec<AfiSafi> = match &capabilities.graceful_restart {
             Some(cap) => cap.filter_stale(stale),
             None => stale.into_iter().collect(),
@@ -801,8 +823,8 @@ impl BgpServer {
         self.propagate_routes(delta).await;
     }
 
-    /// Process a peer UPDATE on the server: store in adj-rib-in, enforce
-    /// max-prefix, validate, then apply the routes.
+    /// Process a peer UPDATE on the server: validate AFI/SAFIs, store in
+    /// adj-rib-in, enforce max-prefix, then apply the routes.
     async fn handle_peer_update(&mut self, peer_ip: IpAddr, mut routes: Vec<PendingRoute>) {
         let Some(peer) = self.peers.get_mut(&peer_ip) else {
             return;
@@ -838,6 +860,16 @@ impl BgpServer {
         // Announcements for AFI/SAFI validation, before max-prefix drops any
         let (announced, _) = PendingRoute::split(&routes);
 
+        // AFI/SAFI validation (RFC 4760 Section 7), before the UPDATE touches
+        // Adj-RIB-In
+        if !announced.is_empty() {
+            if let Some(drained) = validate_afi_safi(peer, &announced, &negotiated_afi_safis) {
+                let delta = self.loc_rib.remove_peer_paths(peer_ip, &drained);
+                self.propagate_routes(delta).await;
+                return;
+            }
+        }
+
         // Store routes in adj-rib-in in arrival order (RFC 4271 3.2: "unprocessed").
         // A new prefix over its family's max-prefix limit is dropped instead.
         let mut over_limit: HashSet<AfiSafi> = HashSet::new();
@@ -861,11 +893,6 @@ impl BgpServer {
                 true
             }
         });
-
-        // AFI/SAFI validation (RFC 4760 Section 7)
-        if !announced.is_empty() && !validate_afi_safi(peer, &announced, &negotiated_afi_safis) {
-            return;
-        }
 
         // Treat-as-withdraw routes that fail a check
         withdraw_invalid_routes(&mut routes, |path| {
@@ -1008,17 +1035,17 @@ impl BgpServer {
 }
 
 /// Validate AFI/SAFI for announced routes against negotiated capabilities.
-/// Returns false if UPDATE should be ignored entirely.
+/// Returns the paths to withdraw if the UPDATE should be ignored entirely.
 fn validate_afi_safi(
     peer: &mut PeerInfo,
     announced: &[RoutePath],
     negotiated: &HashSet<AfiSafi>,
-) -> bool {
+) -> Option<Vec<PeerPaths>> {
     for pp in announced {
         let afi_safi = pp.key.afi_safi();
 
         if peer.disabled_afi_safi.contains(&afi_safi) {
-            return false;
+            return Some(Vec::new());
         }
 
         if !negotiated.is_empty() && !negotiated.contains(&afi_safi) {
@@ -1032,10 +1059,10 @@ fn validate_afi_safi(
                       "cleared adj-rib-in for non-negotiated AFI/SAFI");
             }
             peer.disabled_afi_safi.insert(afi_safi);
-            return false;
+            return Some(drained);
         }
     }
-    true
+    None
 }
 
 /// RFC 4271 6.3: Check first AS in path matches peer ASN.

@@ -172,12 +172,15 @@ Resolution:
 
 - `Path` (`rib/path.rs`) carries `local_path_id` (ours, for sending),
   `remote_path_id` (from the peer), shared attributes (`Arc<PathAttrs>`), a
-  stale flag (graceful restart) and the RPKI state.
+  stale flag (graceful restart, route refresh) and the RPKI state.
+- Stale state lives in each peer's Adj-RIB-In only. Marking, sweeping and
+  the LLGR transition change the Adj-RIB-In first, then apply the changed
+  paths to the Loc-RIB. So they cost the peer's own table, and the Loc-RIB
+  never holds a peer path that the peer's Adj-RIB-In does not.
 - Path IDs come from `BitmapPathIdAllocator`.
 - Best path: `rank_paths` (`rib/path.rs`) keeps each route's paths best
-  first. MED only ranks paths from the same neighbor AS, so the pairwise
-  `Path::best_path_cmp` is not a total order over all paths. It sorts each
-  neighbor AS's paths, then merges their heads.
+  first. MED only compares paths from the same neighbor AS, so it sorts
+  each neighbor AS's paths, then merges them.
 - Each peer has its own `AdjRibOut` (`rib/rib_out.rs`), keyed by family,
   prefix and path ID. It records what was sent, so withdrawals are correct
   when paths change.
