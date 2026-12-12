@@ -73,43 +73,60 @@ impl Peer {
                 }
                 None => None,
             };
-            tokio::select! {
-                result = create_and_bind_tcp_socket(self.local_config.addr, peer_addr, md5_key.as_deref(), ttl_min, if_index) => {
-                    match result {
-                        Ok(stream) => {
-                            info!(peer_ip = %self.addr, "TCP connection established");
-                            let (rx, tx) = stream.into_split();
-                            self.conn = Some(TcpConnection::new(tx, rx));
-                            self.conn_dialed = true;
-                            self.connection_ready().await;
+            // One dial and one sleep for the whole wait: ops that Connect
+            // ignores (e.g. ManualStart, RFC 4271 8.2.2) must not drop the
+            // dial or restart ConnectRetry.
+            let dial = create_and_bind_tcp_socket(
+                self.local_config.addr,
+                peer_addr,
+                md5_key.as_deref(),
+                ttl_min,
+                if_index,
+            );
+            tokio::pin!(dial);
+            let retry = tokio::time::sleep(Duration::from_secs(self.connect_retry_secs));
+            tokio::pin!(retry);
+
+            loop {
+                tokio::select! {
+                    result = &mut dial => {
+                        match result {
+                            Ok(stream) => {
+                                info!(peer_ip = %self.addr, "TCP connection established");
+                                let (rx, tx) = stream.into_split();
+                                self.conn = Some(TcpConnection::new(tx, rx));
+                                self.conn_dialed = true;
+                                self.connection_ready().await;
+                            }
+                            Err(e) => {
+                                debug!(peer_ip = %self.addr, error = %e, "TCP connection failed");
+                                self.try_process_event(&FsmEvent::TcpConnectionFails).await;
+                            }
                         }
-                        Err(e) => {
-                            debug!(peer_ip = %self.addr, error = %e, "TCP connection failed");
-                            self.try_process_event(&FsmEvent::TcpConnectionFails).await;
+                    }
+                    _ = &mut retry => {
+                        debug!(peer_ip = %self.addr, "ConnectRetryTimer expired");
+                        self.try_process_event(&FsmEvent::ConnectRetryTimerExpires).await;
+                    }
+                    op = self.peer_rx.recv() => {
+                        match op {
+                            Some(PeerOp::ManualStop) => {
+                                self.try_process_event(&FsmEvent::ManualStop).await;
+                            }
+                            Some(PeerOp::TcpConnectionAccepted { tcp_tx, tcp_rx }) => {
+                                // Adopt the accepted connection; the in-flight
+                                // dial is cancelled when its future drops.
+                                self.on_conn_accepted(tcp_tx, tcp_rx).await;
+                            }
+                            Some(PeerOp::Shutdown(subcode)) => {
+                                return self.shutdown_before_open(subcode).await;
+                            }
+                            None => return true,
+                            _ => continue,
                         }
                     }
                 }
-                _ = tokio::time::sleep(Duration::from_secs(self.connect_retry_secs)) => {
-                    debug!(peer_ip = %self.addr, "ConnectRetryTimer expired");
-                    self.try_process_event(&FsmEvent::ConnectRetryTimerExpires).await;
-                }
-                op = self.peer_rx.recv() => {
-                    match op {
-                        Some(PeerOp::ManualStop) => {
-                            self.try_process_event(&FsmEvent::ManualStop).await;
-                        }
-                        Some(PeerOp::TcpConnectionAccepted { tcp_tx, tcp_rx }) => {
-                            // Adopt the accepted connection; the in-flight dial
-                            // is cancelled when its future drops.
-                            self.on_conn_accepted(tcp_tx, tcp_rx).await;
-                        }
-                        Some(PeerOp::Shutdown(subcode)) => {
-                            return self.shutdown_before_open(subcode).await;
-                        }
-                        None => return true,
-                        _ => {}
-                    }
-                }
+                break;
             }
         }
         false

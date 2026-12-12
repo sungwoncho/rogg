@@ -544,6 +544,53 @@ async fn test_idle_hold_time_delay() {
     );
 }
 
+/// EnablePeer in Active is ignored (RFC 4271 8.2.2), so calling it more often
+/// than ConnectRetry must not keep pushing back the next dial.
+#[tokio::test]
+async fn test_enable_peer_in_active_keeps_connect_retry() {
+    let connect_retry_secs = 2;
+    let mut config = bgp_config(65001, "127.0.0.1:0", Ipv4Addr::new(1, 1, 1, 1), 3);
+    config.connect_retry_secs = connect_retry_secs;
+    let server = start_test_server(config).await;
+
+    // Reserve a port with nothing listening, so the first dial gets RST.
+    let port = {
+        let listener = tokio::net::TcpListener::bind("127.0.0.2:0").await.unwrap();
+        listener.local_addr().unwrap().port()
+    };
+    server
+        .client
+        .add_peer(
+            "127.0.0.2".to_string(),
+            Some(SessionConfig {
+                port: Some(port as u32),
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap();
+    poll_peer_state(&server, BgpState::Active).await;
+
+    let listener = tokio::net::TcpListener::bind(("127.0.0.2", port))
+        .await
+        .unwrap();
+    let mut enable = tokio::time::interval(Duration::from_millis(300));
+    let deadline = tokio::time::sleep(Duration::from_secs(connect_retry_secs + 3));
+    tokio::pin!(deadline);
+    loop {
+        tokio::select! {
+            result = listener.accept() => {
+                result.unwrap();
+                break;
+            }
+            _ = enable.tick() => {
+                server.client.enable_peer("127.0.0.2".to_string()).await.unwrap();
+            }
+            _ = &mut deadline => panic!("EnablePeer calls in Active kept rogg from redialing"),
+        }
+    }
+}
+
 /// Test that allow_automatic_start=false prevents auto-reconnect
 #[tokio::test]
 async fn test_allow_automatic_start_false() {
@@ -1833,6 +1880,60 @@ async fn test_graceful_restart_sweeps_stale() {
         )
         .await;
     }
+}
+
+/// RFC 4724 Section 4.2: the Restart Time bounds re-establishment only. Once
+/// the session is Established again, stale routes survive it.
+#[tokio::test]
+async fn test_graceful_restart_timer_cancelled_on_reestablish() {
+    let restart_time = 5u16;
+    let server = start_test_server(test_config(65001, 1)).await;
+    server
+        .client
+        .add_peer(
+            "127.0.0.2".to_string(),
+            Some(SessionConfig {
+                passive_mode: Some(true),
+                graceful_restart: Some(GracefulRestartConfig {
+                    enabled: Some(true),
+                    restart_time_secs: Some(restart_time as u32),
+                }),
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap();
+
+    let mut fake = FakePeer::connect_and_handshake(
+        Some("127.0.0.2"),
+        &server,
+        65002,
+        Ipv4Addr::new(2, 2, 2, 2),
+        Some(vec![build_gr_capability(restart_time, false)]),
+    )
+    .await;
+    poll_peer_established(&server, "127.0.0.2").await;
+    apply_import_accept_all(&server, "127.0.0.2").await;
+    fake_announce_prefix(&server, &mut fake, &[24, 10, 0, 0], "10.0.0.0/24").await;
+
+    drop(fake);
+    poll_peer_not_established(&server, "127.0.0.2").await;
+    let _fake = FakePeer::connect_and_handshake(
+        Some("127.0.0.2"),
+        &server,
+        65002,
+        Ipv4Addr::new(2, 2, 2, 2),
+        Some(vec![build_gr_capability(restart_time, true)]),
+    )
+    .await;
+    poll_peer_established(&server, "127.0.0.2").await;
+
+    poll_while(
+        || has_route(&server, "10.0.0.0/24"),
+        Duration::from_secs(restart_time as u64 + 1),
+        "stale route must survive the Restart Time while the session is up",
+    )
+    .await;
 }
 
 /// RFC 4724: GR reconnection - when the session is Established with GR and a
