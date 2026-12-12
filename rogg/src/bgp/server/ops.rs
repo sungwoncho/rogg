@@ -19,7 +19,7 @@ use crate::bgp::metrics;
 use crate::bgp::peer::{BgpState, PeerCapabilities, PeerOp, PendingRoute};
 use crate::bgp::policy::{AfiSafiPolicies, PolicyResult};
 use crate::bgp::rib::rib_loc::RouteDelta;
-use crate::bgp::rib::{Path, PathAttrs, RouteKey, RoutePath, DEFAULT_LOCAL_PREF};
+use crate::bgp::rib::{llgr_transition, Path, PathAttrs, RouteKey, RoutePath, DEFAULT_LOCAL_PREF};
 use crate::bgp::rpki::vrp::{Vrp, VrpTable};
 use crate::bgp::types::PeerDownReason;
 use crate::bgp::wire::community;
@@ -959,12 +959,17 @@ impl BgpServer {
     }
 
     /// Re-run import policy on routes already in adj-rib-in (e.g. after VRP change).
+    /// Stale paths of families in the LLGR phase get the LLGR treatment again
+    /// (RFC 9494 Section 4.3).
     fn reevaluate_routes(&mut self, routes: Vec<(IpAddr, Vec<RoutePath>)>) -> RouteDelta {
         let local_asn = self.config.asn;
         let mut delta = RouteDelta::new();
         for (peer_ip, peer_routes) in routes {
-            let import_policies = match self.peers.get(&peer_ip) {
-                Some(peer) => peer.import_policies.clone(),
+            let (import_policies, llgr_families) = match self.peers.get(&peer_ip) {
+                Some(peer) => (
+                    peer.import_policies.clone(),
+                    peer.llgr_timers.keys().into_iter().collect::<HashSet<_>>(),
+                ),
                 None => continue,
             };
             let vrp_table = &self.vrp_table;
@@ -975,7 +980,13 @@ impl BgpServer {
             let peer_delta = self
                 .loc_rib
                 .apply_peer_update(peer_ip, &routes, |route_key, path| {
-                    apply_import(vrp_table, local_asn, &import_policies, route_key, path)
+                    if !apply_import(vrp_table, local_asn, &import_policies, route_key, path) {
+                        return false;
+                    }
+                    if path.stale && llgr_families.contains(&route_key.afi_safi()) {
+                        return llgr_transition(path);
+                    }
+                    true
                 });
             delta.extend(peer_delta);
         }

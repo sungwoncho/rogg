@@ -32,4 +32,5 @@ mod types;
 pub use path::{rank_paths, Path, PathAttrs, DEFAULT_LOCAL_PREF};
 pub use rib_loc::RouteDelta;
 pub use rib_out::AdjRibOut;
+pub(crate) use stale::llgr_transition;
 pub use types::{split_withdrawals, Route, RouteKey, RoutePath, RouteSource, Withdrawal};

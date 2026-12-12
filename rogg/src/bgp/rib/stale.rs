@@ -31,18 +31,21 @@ impl StaleStrategy {
     fn apply(&self, path: &mut Arc<Path>) -> bool {
         match self {
             StaleStrategy::Sweep => false,
-            StaleStrategy::TransitionToLlgr => {
-                if path.attrs.communities.contains(&community::NO_LLGR) {
-                    return false;
-                }
-                let mutable = Arc::make_mut(path);
-                if !mutable.attrs.communities.contains(&community::LLGR_STALE) {
-                    mutable.attrs_mut().communities.push(community::LLGR_STALE);
-                }
-                true
-            }
+            StaleStrategy::TransitionToLlgr => llgr_transition(Arc::make_mut(path)),
         }
     }
+}
+
+/// RFC 9494 Section 4.3: LLGR treatment of a stale path. Returns false if the
+/// path carries NO_LLGR and must be removed, else tags it with LLGR_STALE.
+pub(crate) fn llgr_transition(path: &mut Path) -> bool {
+    if path.attrs.communities.contains(&community::NO_LLGR) {
+        return false;
+    }
+    if !path.attrs.communities.contains(&community::LLGR_STALE) {
+        path.attrs_mut().communities.push(community::LLGR_STALE);
+    }
+    true
 }
 
 /// Mark all paths from a peer as stale across the given routes.
