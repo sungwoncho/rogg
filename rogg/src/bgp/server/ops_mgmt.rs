@@ -43,6 +43,7 @@ use std::str::FromStr;
 use std::sync::Arc;
 use tokio::sync::{mpsc, oneshot};
 
+use super::ops::validate_origin;
 use crate::bgp::rpki::manager::{RpkiCacheState, RpkiOp};
 use crate::bgp::rpki::vrp::{RpkiValidation, Vrp};
 
@@ -839,7 +840,15 @@ impl BgpServer {
 
         info!(?key, next_hop = ?attrs.next_hop, "adding route via request");
 
-        match self.loc_rib.add_local_route(key, attrs) {
+        let local_asn = self.config.asn;
+        let vrp_table = &self.vrp_table;
+        let result = self
+            .loc_rib
+            .add_local_route(key.clone(), attrs, |path| match &key {
+                RouteKey::Prefix(prefix) => validate_origin(vrp_table, local_asn, prefix, path),
+                RouteKey::LinkState(_) => RpkiValidation::NotFound,
+            });
+        match result {
             Ok(delta) => {
                 self.propagate_routes(delta).await;
                 let _ = response.send(Ok(()));

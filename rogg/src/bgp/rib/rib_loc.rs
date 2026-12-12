@@ -108,28 +108,27 @@ fn upsert_path_in_route<A: PathIdAllocator>(
     path_ids: &mut A,
 ) {
     match route.paths.iter_mut().find(|p| p.matches_remote(&path)) {
-        Some(existing) => {
-            if existing.attrs != path.attrs {
-                Arc::make_mut(&mut path).local_path_id = existing.local_path_id;
-                *existing = path;
-            } else {
-                // Attrs unchanged — update local metadata in place to preserve
-                // Arc identity (ADD-PATH relies on ptr_eq for propagation).
-                if existing.rpki_state != path.rpki_state {
-                    Arc::make_mut(existing).rpki_state = path.rpki_state;
-                }
-                if existing.stale {
-                    Arc::make_mut(existing).stale = false;
-                }
+        Some(existing) if existing.attrs == path.attrs => {
+            // Attrs unchanged — update local metadata in place to preserve
+            // Arc identity (ADD-PATH relies on ptr_eq for propagation).
+            if existing.rpki_state != path.rpki_state {
+                Arc::make_mut(existing).rpki_state = path.rpki_state;
             }
+            if existing.stale {
+                Arc::make_mut(existing).stale = false;
+            }
+        }
+        Some(existing) => {
+            Arc::make_mut(&mut path).local_path_id = existing.local_path_id;
+            *existing = path;
+            rank_paths(&mut route.paths);
         }
         None => {
             Arc::make_mut(&mut path).local_path_id = Some(path_ids.alloc());
             route.paths.push(path);
+            rank_paths(&mut route.paths);
         }
     }
-
-    rank_paths(&mut route.paths);
 }
 
 /// Remove paths matching a predicate from a route. Returns freed local_path_ids.
@@ -140,7 +139,12 @@ fn remove_paths_from_route(route: &mut Route, should_remove: impl Fn(&Path) -> b
         .filter(|p| should_remove(p))
         .filter_map(|p| p.local_path_id)
         .collect();
+    let before = route.paths.len();
     route.paths.retain(|p| !should_remove(p));
+    // Removing a path can change the order of the rest.
+    if route.paths.len() != before {
+        rank_paths(&mut route.paths);
+    }
     freed_path_ids
 }
 
@@ -361,15 +365,16 @@ impl<A: PathIdAllocator> LocRib<A> {
         }
     }
 
-    /// Add a locally originated route.
+    /// Add a locally originated route. `validate` stamps its RPKI state.
     /// Returns Err if the route was rejected (e.g. max LS entries reached).
     pub fn add_local_route(
         &mut self,
         key: RouteKey,
         path_attrs: PathAttrs,
+        validate: impl FnOnce(&Path) -> RpkiValidation,
     ) -> Result<RouteDelta, LocRibError> {
         let old_best = self.get_best_path(&key).map(Arc::clone);
-        let path = Arc::new(Path {
+        let mut path = Path {
             local_path_id: None,
             remote_path_id: None,
             stale: false,
@@ -379,8 +384,9 @@ impl<A: PathIdAllocator> LocRib<A> {
                 local_pref: path_attrs.local_pref.or(Some(DEFAULT_LOCAL_PREF)),
                 ..path_attrs
             }),
-        });
-        if !self.upsert_path(key.clone(), path) {
+        };
+        path.rpki_state = validate(&path);
+        if !self.upsert_path(key.clone(), Arc::new(path)) {
             return Err(LocRibError::MaxLsEntriesReached {
                 limit: self.config.max_ls_entries,
             });
@@ -394,6 +400,51 @@ impl<A: PathIdAllocator> LocRib<A> {
             best_changed,
             changed: vec![key],
         })
+    }
+
+    /// Re-validate local paths of the given prefixes after a VRP change.
+    /// Only prefixes whose RPKI state changed are reported in the delta.
+    pub fn revalidate_local_paths<F>(
+        &mut self,
+        prefixes: &HashSet<IpNetwork>,
+        validate: F,
+    ) -> RouteDelta
+    where
+        F: Fn(&IpNetwork, &Path) -> RpkiValidation,
+    {
+        let mut changed = Vec::new();
+        let mut old_best: HashMap<RouteKey, Option<Arc<Path>>> = HashMap::new();
+        for prefix in prefixes {
+            let key = RouteKey::Prefix(*prefix);
+            let best = self.get_best_path(&key).map(Arc::clone);
+            let Some(route) = self.get_route_mut(&key) else {
+                continue;
+            };
+            let mut touched = false;
+            for path in route.paths.iter_mut() {
+                if path.attrs.source != RouteSource::Local {
+                    continue;
+                }
+                let state = validate(prefix, path);
+                if state != path.rpki_state {
+                    Arc::make_mut(path).rpki_state = state;
+                    touched = true;
+                }
+            }
+            if touched {
+                old_best.insert(key.clone(), best);
+                changed.push(key);
+            }
+        }
+        let best_changed = changed
+            .iter()
+            .filter(|key| self.best_path_changed(key, old_best.get(*key).and_then(Option::as_ref)))
+            .cloned()
+            .collect();
+        RouteDelta {
+            best_changed,
+            changed,
+        }
     }
 
     /// Remove a locally originated route
@@ -953,6 +1004,7 @@ mod tests {
                     cluster_list: vec![],
                     ls_attr: None,
                 },
+                |_| RpkiValidation::NotFound,
             )
             .expect("add_local_route should succeed");
         assert_eq!(loc_rib.routes_len(), 1);
@@ -992,6 +1044,7 @@ mod tests {
                     cluster_list: vec![],
                     ls_attr: None,
                 },
+                |_| RpkiValidation::NotFound,
             )
             .expect("add_local_route should succeed");
 
@@ -1296,6 +1349,7 @@ mod tests {
                     cluster_list: vec![],
                     ls_attr: None,
                 },
+                |_| RpkiValidation::NotFound,
             )
             .expect("add_local_route should succeed");
         loc_rib.remove_local_route(&key);
@@ -1976,11 +2030,13 @@ mod tests {
         let nlri1 = test_ls_nlri(1);
         let key1 = ls_key(nlri1);
         let attrs = PathAttrs::clone(&create_test_path(test_peer_ip(), test_bgp_id()).attrs);
-        assert!(loc_rib.add_local_route(key1, attrs.clone()).is_ok());
+        assert!(loc_rib
+            .add_local_route(key1, attrs.clone(), |_| RpkiValidation::NotFound)
+            .is_ok());
 
         let nlri2 = test_ls_nlri(2);
         let key2 = ls_key(nlri2);
-        let result = loc_rib.add_local_route(key2, attrs);
+        let result = loc_rib.add_local_route(key2, attrs, |_| RpkiValidation::NotFound);
         assert!(
             matches!(result, Err(LocRibError::MaxLsEntriesReached { limit: 1 })),
             "expected MaxLsEntriesReached, got {result:?}"
@@ -2026,6 +2082,25 @@ mod tests {
                 "order {idx}"
             );
         }
+    }
+
+    #[test]
+    fn test_med_best_path_after_removal() {
+        // Ranked C, A, B. Without A, B no longer loses on MED and beats C on BGP ID.
+        let path_a = med_path(1, 3, 100, 10);
+        let path_b = med_path(2, 1, 100, 20);
+        let path_c = med_path(3, 2, 200, 0);
+        let key = RouteKey::Prefix(create_test_prefix());
+        let mut loc_rib = LocRib::with_path_ids(FakeAllocator::new());
+        for path in [&path_a, &path_b, &path_c] {
+            loc_rib.upsert_path(key.clone(), path.clone());
+        }
+        let best = loc_rib.get_best_path(&key).unwrap();
+        assert_eq!(best.source().peer_ip(), path_c.source().peer_ip());
+
+        loc_rib.remove_routes_from_peer(path_a.source().peer_ip().unwrap());
+        let best = loc_rib.get_best_path(&key).unwrap();
+        assert_eq!(best.source().peer_ip(), path_b.source().peer_ip());
     }
 
     #[test]
