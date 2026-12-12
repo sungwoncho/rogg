@@ -65,7 +65,9 @@ impl Peer {
             (BgpState::Established, FsmEvent::BgpKeepaliveReceived) => {
                 self.fsm.timers.reset_hold_timer();
                 self.established_at = Some(Instant::now());
+                self.session += 1;
                 self.convergence_reported.clear();
+                self.cancel_gr_restart_timer();
                 self.metric(
                     metrics::SESSION_ESTABLISHED_COUNT,
                     1,
@@ -116,10 +118,14 @@ mod tests {
     use super::*;
     use crate::bgp::peer::states::tests::create_test_peer_with_state;
     use crate::bgp::peer::BgpOpenParams;
+    use crate::bgp::peer::GracefulRestartState;
     use crate::bgp::peer::PeerCapabilities;
     use crate::bgp::wire::msg_notification::{
         BgpError, CeaseSubcode, NotificationMessage, UpdateMessageError,
     };
+    use std::collections::{HashMap, HashSet};
+    use std::future::pending;
+    use tokio::task::yield_now;
 
     #[tokio::test]
     async fn test_openconfirm_ignores_start_events() {
@@ -557,6 +563,16 @@ mod tests {
         let mut peer = create_test_peer_with_state(BgpState::OpenConfirm).await;
         peer.fsm.timers.start_hold_timer();
         peer.fsm.timers.start_keepalive_timer();
+        let timer = tokio::spawn(pending::<()>());
+        let timer_abort = timer.abort_handle();
+        peer.gr_state = Some(GracefulRestartState {
+            in_restart: HashMap::new(),
+            restart_timer: Some(timer),
+            eor_received: HashSet::new(),
+            afi_safis: HashSet::new(),
+            eor_sent: HashSet::new(),
+            loc_rib_received: HashMap::new(),
+        });
 
         peer.process_event(&FsmEvent::BgpKeepaliveReceived)
             .await
@@ -564,6 +580,34 @@ mod tests {
 
         assert_eq!(peer.state(), BgpState::Established);
         assert!(peer.established_at.is_some());
+        // RFC 4724 Section 4.2
+        assert!(peer.gr_state.unwrap().restart_timer.is_none());
+        yield_now().await;
+        assert!(timer_abort.is_finished());
+    }
+
+    #[tokio::test]
+    async fn test_openconfirm_established_starts_new_session() {
+        // Each Established session gets a new number, reported to the server
+        // so what it builds for the session can be told apart from what it
+        // built for the previous one.
+        let mut peer = create_test_peer_with_state(BgpState::OpenConfirm).await;
+        let (server_tx, mut server_rx) = tokio::sync::mpsc::unbounded_channel();
+        peer.server_tx = server_tx;
+        peer.session = 1;
+
+        peer.process_event(&FsmEvent::BgpKeepaliveReceived)
+            .await
+            .unwrap();
+
+        assert_eq!(peer.session, 2);
+        let mut reported = None;
+        while let Ok(op) = server_rx.try_recv() {
+            if let ServerOp::PeerStateChanged { state, session, .. } = op {
+                reported = Some((state, session));
+            }
+        }
+        assert_eq!(reported, Some((BgpState::Established, 2)));
     }
 
     #[tokio::test]
