@@ -115,7 +115,11 @@ pub(super) fn validate_attribute_length(
     Ok(())
 }
 
-pub(super) fn validate_well_known_mandatory_attributes(path_attributes: &[PathAttribute]) -> bool {
+/// `has_classic_nlri`: whether the classic NLRI field holds routes.
+pub(super) fn validate_well_known_mandatory_attributes(
+    path_attributes: &[PathAttribute],
+    has_classic_nlri: bool,
+) -> bool {
     let has_origin = path_attributes
         .iter()
         .any(|attr| matches!(attr.value, PathAttrValue::Origin(_)));
@@ -125,9 +129,6 @@ pub(super) fn validate_well_known_mandatory_attributes(path_attributes: &[PathAt
     let has_next_hop = path_attributes
         .iter()
         .any(|attr| matches!(attr.value, PathAttrValue::NextHop(_)));
-    let has_mp_reach = path_attributes
-        .iter()
-        .any(|attr| matches!(attr.value, PathAttrValue::MpReachNlri(_)));
 
     if !has_origin {
         warn!("missing ORIGIN attribute, treat-as-withdraw per RFC 7606");
@@ -139,9 +140,10 @@ pub(super) fn validate_well_known_mandatory_attributes(path_attributes: &[PathAt
         return false;
     }
 
-    // NEXT_HOP is required UNLESS MP_REACH_NLRI is present
-    if !has_next_hop && !has_mp_reach {
-        warn!("missing NEXT_HOP attribute, treat-as-withdraw per RFC 7606");
+    // RFC 4760 Section 3: NEXT_HOP is required when the classic NLRI field
+    // is not empty, even if MP_REACH_NLRI is present (RFC 7606 Section 3(d)).
+    if !has_next_hop && has_classic_nlri {
+        warn!("missing NEXT_HOP attribute, treat-as-withdraw");
         return false;
     }
 
@@ -243,15 +245,10 @@ fn parse_mp_next_hop(next_hop: &[u8], afi: Afi) -> Result<NextHopAddr, ParserErr
         // RFC 8950: IPv6 next hop for IPv4 NLRI. Length was checked against
         // the negotiated capability.
         Afi::Ipv4 if next_hop.len() != 4 => parse_ipv6_next_hop(next_hop),
-        Afi::Ipv4 => {
-            let addr = exact::<4>(next_hop)
-                .map(Ipv4Addr::from)
-                .map_err(|_| invalid_next_hop())?;
-            if !is_valid_unicast_ipv4(u32::from(addr)) {
-                return Err(invalid_next_hop());
-            }
-            Ok(NextHopAddr::Ipv4(addr))
-        }
+        // Unusable unicast addresses are treat-as-withdraw, see unusable_mp_next_hop.
+        Afi::Ipv4 => exact::<4>(next_hop)
+            .map(|octets| NextHopAddr::Ipv4(octets.into()))
+            .map_err(|_| invalid_next_hop()),
         Afi::Ipv6 => parse_ipv6_next_hop(next_hop),
         // RFC 9552 Section 5.5: BGP-LS next-hop has no forwarding semantic,
         // so skip unicast validation (e.g. 0.0.0.0 is valid).
@@ -1094,6 +1091,24 @@ fn first_of_type(seen_type_codes: &mut HashSet<u8>, type_code: u8) -> Result<boo
     Ok(false)
 }
 
+/// An MP_REACH_NLRI announcing routes with an IPv4 next hop that isn't a
+/// usable unicast address. Treat-as-withdraw per RFC 4271 Section 6.3.
+fn unusable_mp_next_hop(attribute: &PathAttribute) -> bool {
+    let PathAttrValue::MpReachNlri(mp_reach) = &attribute.value else {
+        return false;
+    };
+    let NextHopAddr::Ipv4(addr) = mp_reach.next_hop else {
+        return false;
+    };
+    let unusable = mp_reach.afi == Afi::Ipv4
+        && !mp_reach.nlri.is_empty()
+        && !is_valid_unicast_ipv4(u32::from(addr));
+    if unusable {
+        warn!(next_hop = %addr, "invalid MP_REACH_NLRI next hop, treat-as-withdraw");
+    }
+    unusable
+}
+
 /// Parse all path attributes from the byte stream.
 ///
 /// Returns `(attributes, treat_as_withdraw)`. The flag is set if any
@@ -1119,6 +1134,7 @@ pub(super) fn read_path_attributes(
         match result {
             PathAttrResult::Parsed(attribute) => {
                 if first_of_type(&mut seen_type_codes, attribute.type_code())? {
+                    treat_as_withdraw |= unusable_mp_next_hop(&attribute);
                     path_attributes.push(attribute);
                 }
             }
@@ -2339,6 +2355,25 @@ mod tests {
                     assert_eq!(err, attribute_length_error(), "{name}");
                 }
             }
+        }
+    }
+
+    #[test]
+    fn test_mp_reach_bad_next_hop_len() {
+        // (name, AFI, next hop length)
+        let cases: [(&str, u16, u8); 4] = [
+            ("ipv4 empty", 1, 0),
+            ("ipv4 short", 1, 3),
+            ("ipv6 empty", 2, 0),
+            ("ipv6 ipv4-sized", 2, 4),
+        ];
+        for (name, afi, next_hop_len) in cases {
+            let mut bytes = afi.to_be_bytes().to_vec();
+            bytes.extend([1, next_hop_len]); // SAFI unicast, next hop length
+            bytes.extend(vec![0; usize::from(next_hop_len)]);
+            bytes.push(0); // Reserved
+            let err = read_attr_mp_reach_nlri(&bytes, DEFAULT_FORMAT).unwrap_err();
+            assert_eq!(err, attribute_length_error(), "{name}");
         }
     }
 
