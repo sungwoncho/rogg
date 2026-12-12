@@ -932,6 +932,57 @@ async fn test_rpki_session_id_mismatch() {
     .await;
 }
 
+/// RFC 8210 Section 5.1: after a cache restart the cache answers the old
+/// Session ID with Error Report 0. The router must start over with Reset Query
+/// instead of repeating the Serial Query.
+#[tokio::test]
+async fn test_rpki_error_report_resets_session() {
+    let mut cache = FakeTcpCache::listen().await;
+    let (server1, server2) = setup_rpki_peer(
+        vec![RpkiCacheConfig {
+            address: cache.address(),
+            ..Default::default()
+        }],
+        65002,
+    )
+    .await;
+
+    cache.accept().await;
+    cache.read_reset_query().await;
+    cache.send_vrps(&[vrp4(10, 0, 0, 0, 8, 24, 65002)]).await;
+
+    announce_and_verify_rpki(&server2, &server1, "10.0.0.0/24", RpkiValidation::RpkiValid).await;
+
+    cache.send_notify().await;
+    cache.read_serial_query().await;
+    cache.send_error(ErrorCode::CorruptData).await;
+
+    cache.accept().await;
+    cache.read_reset_query().await;
+    cache
+        .send_vrps(&[vrp4(192, 168, 0, 0, 16, 24, 65002)])
+        .await;
+
+    announce_route(
+        &server2,
+        RouteParams::Ip(Box::new(IpRouteParams {
+            prefix: "192.168.1.0/24".to_string(),
+            next_hop: server2.address.to_string(),
+            ..Default::default()
+        })),
+    )
+    .await;
+
+    poll_rib(&[(
+        &server1,
+        vec![
+            rpki_v4_route("10.0.0.0/24", RpkiValidation::RpkiNotFound, &server2),
+            rpki_v4_route("192.168.1.0/24", RpkiValidation::RpkiValid, &server2),
+        ],
+    )])
+    .await;
+}
+
 /// IPv6 VRP validation: Valid, Invalid, NotFound with IPv6 prefixes and max_length.
 #[tokio::test]
 async fn test_rpki_ipv6_validation() {

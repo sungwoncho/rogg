@@ -627,7 +627,7 @@ impl CacheSession {
         None
     }
 
-    fn handle_msg_error_report(&self, report: ErrorReport) -> Option<SessionResult> {
+    fn handle_msg_error_report(&mut self, report: ErrorReport) -> Option<SessionResult> {
         let addr = self.config.address;
         // Never send Error Report in response to Error Report (RFC 8210)
         match report.error_code {
@@ -638,6 +638,9 @@ impl CacheSession {
             _ => {
                 error!(%addr, code = ?report.error_code, text = %report.error_text,
                        "fatal error from cache");
+                // The cache may have restarted with a new Session ID (RFC 8210
+                // Section 5.1); the next connection must start with Reset Query.
+                self.reset_session();
                 Some(SessionResult::FatalError(format!(
                     "error report from cache: {:?} - {}",
                     report.error_code, report.error_text
