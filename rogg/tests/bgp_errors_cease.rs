@@ -414,6 +414,51 @@ async fn test_remove_peer_sends_cease_notification() {
 }
 
 #[tokio::test]
+async fn test_commit_peer_change_sends_other_config_change() {
+    let server = start_test_server(bgp_config(
+        65001,
+        "127.0.0.1:0",
+        Ipv4Addr::new(1, 1, 1, 1),
+        300,
+    ))
+    .await;
+
+    server
+        .client
+        .add_peer(
+            "127.0.0.1".to_string(),
+            Some(SessionConfig {
+                passive_mode: Some(true),
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap();
+    server.save_config().await.expect("save config");
+
+    let mut peer = FakePeer::connect(None, &server).await;
+    peer.handshake_open(65002, Ipv4Addr::new(2, 2, 2, 2), 300)
+        .await;
+    peer.handshake_keepalive().await;
+
+    poll_peers(&server, vec![peer.to_peer(BgpState::Established)]).await;
+
+    // The peer stays configured, so RFC 4486 s4 wants subcode 6, not 3.
+    let mut config = server.read_conf();
+    config.peers[0].next_hop_self = true;
+    server
+        .commit_config(config.to_conf_str())
+        .await
+        .expect("commit peer change");
+
+    let notif = peer.read_notification().await;
+    assert_eq!(
+        notif.error(),
+        &BgpError::Cease(CeaseSubcode::OtherConfigurationChange)
+    );
+}
+
+#[tokio::test]
 async fn test_disable_peer_sends_admin_shutdown() {
     let server = start_test_server(bgp_config(
         65001,
