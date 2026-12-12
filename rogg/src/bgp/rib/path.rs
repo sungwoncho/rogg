@@ -19,12 +19,14 @@ use crate::bgp::wire::community::LLGR_STALE;
 use crate::bgp::wire::merge_as_paths;
 use crate::bgp::wire::msg::AfiSafiMask;
 use crate::bgp::wire::msg_update::{
-    Aggregator, AsPathSegment, AsPathSegmentType, NextHopAddr, Origin, PathAttribute, UpdateMessage,
+    Aggregator, AsPathSegment, AsPathSegmentType, NextHopAddr, NlriField, Origin, PathAttribute,
+    UpdateMessage,
 };
 use crate::bgp::wire::msg_update_types::{AsPath, LargeCommunity, AS_TRANS};
 use crate::bgp::wire::multiprotocol::AfiSafi;
 use std::borrow::Borrow;
 use std::cmp::Ordering;
+use std::collections::{BinaryHeap, HashMap};
 use std::net::IpAddr;
 use std::sync::Arc;
 
@@ -181,16 +183,20 @@ impl Path {
 }
 
 impl Path {
-    /// Create a Path from an UPDATE message. Returns None if required attributes are missing.
-    /// peer_supports_4byte_asn: Whether the peer that sent this UPDATE supports 4-byte ASN
+    /// Path for the routes in `field` of an UPDATE. Returns None if required
+    /// attributes are missing.
     pub fn from_update_msg(
         update_msg: &UpdateMessage,
+        field: NlriField,
         source: RouteSource,
         peer_supports_4byte_asn: bool,
     ) -> Option<Self> {
+        let next_hop = match field {
+            NlriField::Classic => update_msg.next_hop_attr()?,
+            NlriField::MpReach => update_msg.mp_reach_next_hop()?,
+        };
         let origin = update_msg.origin()?;
         let as_path_segments = update_msg.as_path()?;
-        let next_hop = update_msg.next_hop()?;
 
         let as_path =
             Self::merge_as4_path_if_needed(update_msg, as_path_segments, peer_supports_4byte_asn);
@@ -393,13 +399,6 @@ impl Path {
             _ => {}
         }
 
-        // RFC 4456 Section 9: Prefer shorter CLUSTER_LIST
-        match other.cluster_list().len().cmp(&self.cluster_list().len()) {
-            Ordering::Greater => return Ordering::Greater,
-            Ordering::Less => return Ordering::Less,
-            Ordering::Equal => {}
-        }
-
         // RFC 4456 Section 9: Use ORIGINATOR_ID instead of BGP ID for iBGP tie-breaking
         if let (
             RouteSource::Ibgp {
@@ -421,6 +420,13 @@ impl Path {
             }
         }
 
+        // RFC 4456 Section 9: Prefer shorter CLUSTER_LIST, after ORIGINATOR_ID
+        match other.cluster_list().len().cmp(&self.cluster_list().len()) {
+            Ordering::Greater => return Ordering::Greater,
+            Ordering::Less => return Ordering::Less,
+            Ordering::Equal => {}
+        }
+
         // Step 7: If both paths are external, prefer the route from the BGP speaker
         // with the lowest BGP Identifier
         match (&self.source(), &other.source()) {
@@ -435,40 +441,63 @@ impl Path {
     }
 }
 
-/// Order paths best first per RFC 4271 Section 9.1.2.2. MED ranks paths only
-/// from the same neighbor AS, so sorting all paths with best_path_cmp is not a
-/// total order. Sort each neighbor AS's paths, then repeatedly take the best of
-/// their heads, which never compare MED. Each pick is the RFC best of the rest.
+/// Order paths best first per RFC 4271 Section 9.1.2.2. MED only compares
+/// paths from the same neighbor AS, so we sort each neighbor AS's paths, then
+/// merge them by repeatedly taking the best head.
 pub fn rank_paths<P: Borrow<Path>>(paths: &mut Vec<P>) {
-    let mut by_neighbor_as: Vec<(Option<u32>, Vec<P>)> = Vec::new();
+    let mut group_of: HashMap<Option<u32>, usize> = HashMap::new();
+    let mut groups: Vec<Group<P>> = Vec::new();
     for path in paths.drain(..) {
-        let neighbor = path.borrow().neighboring_as();
-        match by_neighbor_as.iter_mut().find(|(asn, _)| *asn == neighbor) {
-            Some((_, same_as)) => same_as.push(path),
-            None => by_neighbor_as.push((neighbor, vec![path])),
-        }
+        let idx = *group_of
+            .entry(path.borrow().neighboring_as())
+            .or_insert_with(|| {
+                groups.push(Group(Vec::new()));
+                groups.len() - 1
+            });
+        groups[idx].0.push(path);
     }
-    // Worst first, so each neighbor AS's best path is at the end.
-    for (_, same_as) in by_neighbor_as.iter_mut() {
-        same_as.sort_by(|worse, better| worse.borrow().best_path_cmp(better.borrow()));
+    // Worst first, so each group's best path is at the end.
+    for group in &mut groups {
+        group
+            .0
+            .sort_by(|worse, better| worse.borrow().best_path_cmp(better.borrow()));
     }
-    loop {
-        let mut best: Option<(usize, &Path)> = None;
-        for (idx, (_, same_as)) in by_neighbor_as.iter().enumerate() {
-            let Some(head) = same_as.last().map(Borrow::borrow) else {
-                continue;
-            };
-            if best.is_none_or(|(_, best_head)| head.best_path_cmp(best_head) == Ordering::Greater)
-            {
-                best = Some((idx, head));
-            }
-        }
-        let Some((idx, _)) = best else { break };
-        if let Some(path) = by_neighbor_as[idx].1.pop() {
+    let mut heap = BinaryHeap::from(groups);
+    while let Some(mut group) = heap.pop() {
+        if let Some(path) = group.0.pop() {
             paths.push(path);
+        }
+        if !group.0.is_empty() {
+            heap.push(group);
         }
     }
 }
+
+/// Paths of one neighbor AS, worst first. Orders by best path.
+struct Group<P>(Vec<P>);
+
+impl<P: Borrow<Path>> Ord for Group<P> {
+    fn cmp(&self, other: &Self) -> Ordering {
+        match (self.0.last(), other.0.last()) {
+            (Some(mine), Some(theirs)) => mine.borrow().best_path_cmp(theirs.borrow()),
+            _ => Ordering::Equal,
+        }
+    }
+}
+
+impl<P: Borrow<Path>> PartialOrd for Group<P> {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl<P: Borrow<Path>> PartialEq for Group<P> {
+    fn eq(&self, other: &Self) -> bool {
+        self.cmp(other) == Ordering::Equal
+    }
+}
+
+impl<P: Borrow<Path>> Eq for Group<P> {}
 
 #[cfg(test)]
 mod tests {
@@ -816,6 +845,26 @@ mod tests {
     }
 
     #[test]
+    fn test_originator_id_before_cluster_list() {
+        // RFC 4456 Section 9: ORIGINATOR_ID is compared before CLUSTER_LIST length
+        let mut path1 = make_base_path();
+        let mut path2 = make_base_path();
+        for (path, ip, id, cluster_len) in [(&mut path1, 1, 1, 2), (&mut path2, 2, 9, 1)] {
+            let attrs = path.attrs_mut();
+            attrs.source = RouteSource::Ibgp {
+                peer_ip: test_ip(ip),
+                bgp_id: test_bgp_id(ip),
+                rr_client: false,
+            };
+            attrs.originator_id = Some(test_bgp_id(id));
+            attrs.cluster_list = (0..cluster_len).map(|i| test_bgp_id(100 + i)).collect();
+        }
+
+        // path1 has the lower ORIGINATOR_ID despite the longer CLUSTER_LIST
+        assert_eq!(path1.best_path_cmp(&path2), Ordering::Greater);
+    }
+
+    #[test]
     fn test_from_update_msg() {
         let source = RouteSource::Ebgp {
             peer_ip: test_ip(1),
@@ -851,7 +900,7 @@ mod tests {
         };
         let prefix: IpNetwork = "10.0.0.0/24".parse().unwrap();
         let update = UpdateMessage::new(&path, vec![prefix], DEFAULT_FORMAT);
-        let path = Path::from_update_msg(&update, source, false);
+        let path = Path::from_update_msg(&update, NlriField::Classic, source, false);
         assert!(path.is_some());
         let path = path.unwrap();
         assert_eq!(path.origin(), Origin::IGP);
@@ -865,7 +914,7 @@ mod tests {
 
         // Missing required attrs -> None
         let empty_update = UpdateMessage::new_withdraw(vec![], DEFAULT_FORMAT);
-        assert!(Path::from_update_msg(&empty_update, source, false).is_none());
+        assert!(Path::from_update_msg(&empty_update, NlriField::Classic, source, false).is_none());
     }
 
     #[test]
