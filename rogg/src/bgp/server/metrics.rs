@@ -208,7 +208,7 @@ impl BgpServer {
 }
 
 /// Cap on how long one collection waits for peer-task statistics replies.
-const STATS_FANOUT_TIMEOUT: Duration = Duration::from_secs(2);
+pub(super) const STATS_FANOUT_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// Fan out `PeerOp::GetStatistics` to every established peer. Requests are
 /// all sent up front and replies awaited against one shared deadline, so a

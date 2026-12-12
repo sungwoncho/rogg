@@ -13,13 +13,14 @@
 // limitations under the License.
 
 use super::config::{commit_config, save_config};
+use super::metrics::STATS_FANOUT_TIMEOUT;
 use super::Error;
 use super::{
     bmp_route_format, AdminState, BgpServer, BmpOp, BmpPeerStats, GetPeerResponse,
     GetPeersResponse, PeerInfo, PolicyDirection, ResetType, Rib,
 };
 use crate::bgp::log::info;
-use crate::bgp::peer::PeerOp;
+use crate::bgp::peer::{PeerOp, PeerStatistics};
 use crate::bgp::policy::sets::{
     AsPathSet, CommunitySet, ExtCommunitySet, LargeCommunitySet, NeighborSet, PrefixMatch,
     PrefixSet,
@@ -42,6 +43,7 @@ use std::net::{IpAddr, SocketAddr};
 use std::str::FromStr;
 use std::sync::Arc;
 use tokio::sync::{mpsc, oneshot};
+use tokio::time::timeout;
 
 use crate::bgp::rpki::manager::{RpkiCacheState, RpkiOp};
 use crate::bgp::rpki::vrp::{RpkiValidation, Vrp};
@@ -273,7 +275,7 @@ impl BgpServer {
                 self.handle_get_peers(response);
             }
             MgmtOp::GetPeer { addr, response } => {
-                self.handle_get_peer(addr, response).await;
+                self.handle_get_peer(addr, response);
             }
             MgmtOp::GetRoutes {
                 rib,
@@ -883,7 +885,7 @@ impl BgpServer {
         let _ = response.send(Ok(peers));
     }
 
-    async fn handle_get_peer(
+    fn handle_get_peer(
         &self,
         peer_ip: IpAddr,
         response: oneshot::Sender<Result<GetPeerResponse, Error>>,
@@ -894,20 +896,31 @@ impl BgpServer {
             return;
         };
 
-        let mut stats = entry.get_statistics().await.unwrap_or_default();
-        stats.adj_rib_in_count = entry.adj_rib_in.prefix_count() as u64;
+        let stats_rx = entry.request_statistics();
+        let adj_rib_in_count = entry.adj_rib_in.prefix_count() as u64;
         let (asn, state) = (entry.conn.asn, entry.conn.state);
-
-        let _ = response.send(Ok(GetPeerResponse {
+        let mut reply = GetPeerResponse {
             address: peer_ip.to_string(),
             asn: asn.or(cfg.asn),
             state,
             admin_state: entry.admin_state,
             import_policies: cfg.import_policy_names(),
             export_policies: cfg.export_policy_names(),
-            statistics: stats,
+            statistics: PeerStatistics::default(),
             config: cfg.clone(),
-        }));
+        };
+
+        // A stalled peer task must not block the server loop. Its counters
+        // read zero if it doesn't answer in time.
+        tokio::spawn(async move {
+            if let Some(stats_rx) = stats_rx {
+                if let Ok(Ok(stats)) = timeout(STATS_FANOUT_TIMEOUT, stats_rx).await {
+                    reply.statistics = stats;
+                }
+            }
+            reply.statistics.adj_rib_in_count = adj_rib_in_count;
+            let _ = response.send(Ok(reply));
+        });
     }
 
     fn get_routes(&self, rib: Rib, afi_safi: Option<AfiSafi>) -> Result<Vec<Route>, Error> {
