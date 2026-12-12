@@ -175,9 +175,8 @@ Resolution:
   stale flag (graceful restart) and the RPKI state.
 - Path IDs come from `BitmapPathIdAllocator`.
 - Best path: `rank_paths` (`rib/path.rs`) keeps each route's paths best
-  first. MED only ranks paths from the same neighbor AS, so the pairwise
-  `Path::best_path_cmp` is not a total order over all paths. It sorts each
-  neighbor AS's paths, then merges their heads.
+  first. MED only compares paths from the same neighbor AS, so it sorts
+  each neighbor AS's paths, then merges them.
 - Each peer has its own `AdjRibOut` (`rib/rib_out.rs`), keyed by family,
   prefix and path ID. It records what was sent, so withdrawals are correct
   when paths change.
@@ -221,7 +220,8 @@ Peer task --ServerOp--> Server --Arc<BmpOp> (broadcast)--> BMP task per collecto
   `BmpOp` is `PeerUp`, `PeerDown` or `RouteMonitoring`.
 - Each BMP task (`bmp/task.rs`) turns `BmpOp` into BMP messages, sends
   Initiation on start and Termination on shutdown, and sends Statistics
-  Reports if configured.
+  Reports if configured. Before a Statistics Report it flushes the queued
+  messages, so a collector gets a peer's PeerUp before its statistics.
 - Writes are batched: up to 100 messages or 100ms (`MAX_BATCH_SIZE`,
   `MAX_BATCH_TIME`), serialized into one `write_all()`.
 - `BmpDestination::TcpClient` reconnects with backoff: 1s, 2s, 4s, up to 30s.
