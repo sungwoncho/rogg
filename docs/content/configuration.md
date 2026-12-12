@@ -95,7 +95,7 @@ The block header is the peer's IP address (IPv4 or IPv6). Use `interface <name>`
 | `remote-as` | ASN | Required. Peer ASN. |
 | `port` | u16 | TCP port (default 179). |
 | `interface` | name | Outgoing interface for IPv6 link-local peers. |
-| `md5-key-file` | path | TCP MD5 key file (RFC 2385). Mode 600 recommended. |
+| `md5-key-file` | path | TCP MD5 key file (RFC 2385). Mode 600 recommended. Re-read each time the session restarts, so a key rotated in the file applies to the next session. |
 | `ttl-min` | u8 | RFC 5082 GTSM minimum TTL. |
 | `passive` | bool | Do not initiate connections. |
 | `next-hop-self` | bool | Rewrite NEXT_HOP to self when advertising. |
