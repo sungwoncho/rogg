@@ -364,9 +364,9 @@ impl BgpServer {
                 peer.adj_rib_in.clear_afi_safi(afi_safi);
             }
         }
-        if gr_afi_safis.is_empty() {
-            peer.disabled_afi_safi.clear();
-        }
+        // RFC 4760 Section 7: a family is ignored only for the session that
+        // sent it unnegotiated, GR restart or not
+        peer.disabled_afi_safi.clear();
         info!(%peer_ip, ?gr_afi_safis, "peer session ended");
 
         // Delete routes still stale from the previous restart (RFC 4724

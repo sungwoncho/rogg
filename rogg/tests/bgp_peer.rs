@@ -2763,3 +2763,140 @@ async fn test_gr_non_gr_family_removed_on_disconnect() {
         "GR family route must be retained as stale"
     );
 }
+
+/// RFC 4760 Section 7: a family disabled because the peer sent it without
+/// negotiating it stays disabled only for that session. A GR reconnect that
+/// negotiates the family must accept its routes again.
+#[tokio::test]
+async fn test_disabled_family_cleared_on_gr_reconnect() {
+    let server = start_test_server(test_config(65001, 1)).await;
+    server
+        .client
+        .add_peer(
+            "127.0.0.2".to_string(),
+            Some(SessionConfig {
+                passive_mode: Some(true),
+                graceful_restart: Some(GracefulRestartConfig {
+                    enabled: Some(true),
+                    restart_time_secs: Some(60),
+                }),
+                afi_safis: vec![afi_safi_ipv4_unicast(), afi_safi_ipv6_unicast()],
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap();
+
+    let v4_update = |prefix: [u8; 4]| {
+        build_raw_update(
+            &[],
+            &[
+                &attr_origin_igp(),
+                &attr_as_path_empty(),
+                &attr_next_hop(Ipv4Addr::new(127, 0, 0, 2)),
+                &attr_local_pref(100),
+            ],
+            &prefix,
+            None,
+        )
+    };
+    // One IPv6 route, 2001:<second>::/32, with next hop 2001:db8::2
+    let v6_update = |second: [u8; 2]| {
+        let mut mp_value = vec![0, 2, 1, 16];
+        mp_value.extend_from_slice(
+            &"2001:db8::2"
+                .parse::<std::net::Ipv6Addr>()
+                .unwrap()
+                .octets(),
+        );
+        mp_value.push(0);
+        mp_value.extend_from_slice(&[32, 0x20, 0x01, second[0], second[1]]);
+        let mp_reach = build_attr_bytes(
+            attr_flags::OPTIONAL,
+            attr_type_code::MP_REACH_NLRI,
+            mp_value.len() as u8,
+            &mp_value,
+        );
+        build_raw_update(
+            &[],
+            &[&attr_origin_igp(), &attr_as_path_empty(), &mp_reach],
+            &[],
+            None,
+        )
+    };
+    // GR capability listing IPv6 unicast with F=1
+    let gr_ipv6 = |restart: bool| {
+        let flags_and_time: u16 = if restart { 0x8000 | 60 } else { 60 };
+        let mut cap = vec![64u8, 6];
+        cap.extend_from_slice(&flags_and_time.to_be_bytes());
+        cap.extend_from_slice(&[0, 2, 1, 0x80]);
+        cap
+    };
+    let has_routes = |prefixes: &'static [&'static str]| {
+        let client = server.client.clone();
+        async move {
+            client
+                .list_routes(ListRoutesRequest::default())
+                .await
+                .is_ok_and(|routes| {
+                    prefixes
+                        .iter()
+                        .all(|p| routes.iter().any(|r| route_has_prefix(r, p)))
+                })
+        }
+    };
+
+    // Session 1 negotiates IPv6 only; the IPv4 NLRI disables IPv4. The IPv6
+    // route after it shows the IPv4 UPDATE was processed.
+    let mut fake = FakePeer::connect_and_handshake(
+        Some("127.0.0.2"),
+        &server,
+        65002,
+        Ipv4Addr::new(2, 2, 2, 2),
+        Some(vec![
+            build_multiprotocol_capability_ipv6_unicast(),
+            gr_ipv6(false),
+        ]),
+    )
+    .await;
+    poll_peer_established(&server, "127.0.0.2").await;
+    apply_import_accept_all(&server, "127.0.0.2").await;
+    fake.send_raw(&v4_update([24, 10, 0, 0])).await;
+    fake.send_raw(&v6_update([0x0d, 0xb8])).await;
+    poll_until(
+        || has_routes(&["2001:db8::/32"]),
+        "Timeout waiting for the IPv6 route of session 1",
+    )
+    .await;
+
+    // GR restart: TCP drops without a NOTIFICATION
+    drop(fake);
+    poll_peer_not_established(&server, "127.0.0.2").await;
+
+    // Session 2 negotiates IPv4 and IPv6
+    let mut fake = FakePeer::connect_and_handshake(
+        Some("127.0.0.2"),
+        &server,
+        65002,
+        Ipv4Addr::new(2, 2, 2, 2),
+        Some(vec![
+            build_multiprotocol_capability_ipv4_unicast(),
+            build_multiprotocol_capability_ipv6_unicast(),
+            gr_ipv6(true),
+        ]),
+    )
+    .await;
+    poll_peer_established(&server, "127.0.0.2").await;
+    fake.send_raw(&v4_update([24, 10, 0, 1])).await;
+    fake.send_raw(&v6_update([0x0d, 0xb9])).await;
+    poll_until(
+        || has_routes(&["2001:db9::/32"]),
+        "Timeout waiting for the IPv6 route of session 2",
+    )
+    .await;
+
+    assert!(
+        has_routes(&["10.0.1.0/24"]).await,
+        "IPv4 route must be installed once the new session negotiates IPv4"
+    );
+}
