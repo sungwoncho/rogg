@@ -704,6 +704,12 @@ impl Peer {
     /// the server drops the routes GR would have kept.
     fn set_manually_stopped(&mut self) {
         self.manually_stopped = true;
+        self.cancel_gr_restart_timer();
+    }
+
+    /// Abort the GR restart timer. Stale routes then wait for End-of-RIB
+    /// (RFC 4724 Section 4.2).
+    pub(super) fn cancel_gr_restart_timer(&mut self) {
         if let Some(timer) = self
             .gr_state
             .as_mut()
@@ -905,9 +911,12 @@ impl Peer {
             gr_state.in_restart.insert(afi_safi, false);
 
             // Cancel restart timer if all expected EORs received
+            // Families the new session dropped will never send an EoR.
+            let negotiated = self.capabilities.afi_safis();
             let all_eors_received = gr_state
                 .afi_safis
                 .iter()
+                .filter(|afi_safi| negotiated.contains(afi_safi))
                 .all(|afi_safi| gr_state.eor_received.contains(afi_safi));
 
             if all_eors_received {
@@ -942,11 +951,6 @@ impl Peer {
         for afi_safi in afi_safis {
             // Skip if already sent
             if gr_state.eor_sent.contains(afi_safi) {
-                continue;
-            }
-
-            // Only send for negotiated AFI/SAFIs
-            if !gr_state.afi_safis.contains(afi_safi) {
                 continue;
             }
 
