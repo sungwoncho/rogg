@@ -175,9 +175,8 @@ Resolution:
   stale flag (graceful restart) and the RPKI state.
 - Path IDs come from `BitmapPathIdAllocator`.
 - Best path: `rank_paths` (`rib/path.rs`) keeps each route's paths best
-  first. MED only ranks paths from the same neighbor AS, so the pairwise
-  `Path::best_path_cmp` is not a total order over all paths. It sorts each
-  neighbor AS's paths, then merges their heads.
+  first. MED only compares paths from the same neighbor AS, so it sorts
+  each neighbor AS's paths, then merges them.
 - Each peer has its own `AdjRibOut` (`rib/rib_out.rs`), keyed by family,
   prefix and path ID. It records what was sent, so withdrawals are correct
   when paths change.
@@ -228,6 +227,9 @@ Peer task --ServerOp--> Server --Arc<BmpOp> (broadcast)--> BMP task per collecto
 - When a collector is added on a running daemon, it gets PeerUp for each
   established peer, then each peer's Adj-RIB-In as Route Monitoring
   (`server/ops_mgmt.rs`).
+- Route Monitoring is pre-policy Adj-RIB-In: live updates report the routes as
+  the peer sent them (before AS-loop and other treat-as-withdraw checks), the
+  same as that dump.
 
 Config:
 
