@@ -642,7 +642,9 @@ async fn test_rpki_cache_failover() {
     )
     .await;
 
-    // Only preferred (preference=0) connects at startup
+    // Fallback runs until preferred has data, then is stopped
+    fallback.accept().await;
+    fallback.read_reset_query().await;
     let vrp = vrp4(10, 0, 0, 0, 8, 24, 65002);
     preferred.accept().await;
     preferred.read_reset_query().await;
@@ -698,17 +700,29 @@ async fn test_rpki_cache_failover() {
     .await;
 }
 
-/// Preference tiers: which caches end up with VRPs in use. Down caches
-/// refuse connections. Up caches send one VRP and keep the session open,
-/// and must not be used unless listed in `want`.
+/// Preference tiers: which caches end up with VRPs in use. Caches that send
+/// VRPs keep the session open and must not be used unless listed in `want`.
 #[tokio::test]
 async fn test_rpki_cache_tiers() {
-    const UP: bool = true;
-    const DOWN: bool = false;
+    #[derive(Clone, Copy, PartialEq)]
+    enum Mode {
+        /// Sends one VRP on every connection.
+        Up,
+        /// Refuses connections.
+        Down,
+        /// Accepts and never answers the Reset Query.
+        Silent,
+        /// Answers the Reset Query with No Data Available.
+        NoData,
+        /// Sends one VRP with a 2 s expire interval, then goes silent.
+        Expires,
+    }
+    const UP: Mode = Mode::Up;
+    const DOWN: Mode = Mode::Down;
     struct Case {
         name: &'static str,
-        /// (preference, up)
-        caches: Vec<(u8, bool)>,
+        /// (preference, mode)
+        caches: Vec<(u8, Mode)>,
         /// Index of a cache to remove once it has synced.
         remove: Option<usize>,
         /// Indexes of the caches whose VRPs must be in use.
@@ -751,26 +765,55 @@ async fn test_rpki_cache_tiers() {
             remove: Some(0),
             want: vec![1],
         },
+        Case {
+            name: "preferred connected, never answers",
+            caches: vec![(0, Mode::Silent), (1, UP)],
+            remove: None,
+            want: vec![1],
+        },
+        Case {
+            name: "preferred has no data",
+            caches: vec![(0, Mode::NoData), (1, UP)],
+            remove: None,
+            want: vec![1],
+        },
+        Case {
+            name: "preferred data expired",
+            caches: vec![(0, Mode::Expires), (1, UP)],
+            remove: None,
+            want: vec![1],
+        },
     ];
 
     for case in cases {
         let mut addresses = Vec::new();
         let mut rpki_caches = Vec::new();
-        for (idx, (preference, up)) in case.caches.iter().enumerate() {
+        for (idx, (preference, mode)) in case.caches.iter().copied().enumerate() {
             let mut cache = FakeTcpCache::listen().await;
             let address = cache.address();
-            if *up {
-                let vrp = vrp4(10, idx as u8, 0, 0, 16, 24, 65003);
-                tokio::spawn(async move {
-                    cache.accept().await;
-                    cache.read_reset_query().await;
-                    cache.send_vrps(&[vrp]).await;
-                    pending::<()>().await;
-                });
+            let vrp = vrp4(10, idx as u8, 0, 0, 16, 24, 65003);
+            match mode {
+                Mode::Up => {
+                    tokio::spawn(cache.serve_vrps(vec![vrp]));
+                }
+                Mode::Down => {}
+                Mode::Silent | Mode::NoData | Mode::Expires => {
+                    tokio::spawn(async move {
+                        cache.accept().await;
+                        cache.read_reset_query().await;
+                        match mode {
+                            Mode::Expires => cache.send_vrps(&[vrp]).await,
+                            Mode::NoData => cache.send_error(ErrorCode::NoDataAvailable).await,
+                            _ => {}
+                        }
+                        pending::<()>().await;
+                    });
+                }
             }
             rpki_caches.push(RpkiCacheConfig {
                 address: address.clone(),
-                preference: *preference,
+                preference,
+                expire_interval: (mode == Mode::Expires).then_some(2),
                 ..Default::default()
             });
             addresses.push(address);
