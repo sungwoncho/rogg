@@ -25,12 +25,13 @@ pub(crate) mod propagate;
 use crate::bgp::bmp::destination::{BmpDestination, BmpTcpClient};
 use crate::bgp::bmp::task::BmpTask;
 use crate::bgp::log::{error, info, warn};
+use crate::bgp::peer::outgoing::batch_announcements;
 use crate::bgp::peer::BgpState;
 use crate::bgp::peer::{LocalConfig, Peer, PeerCapabilities, PeerOp, PeerStatistics};
 use crate::bgp::policy::{AfiSafiPolicies, Policy, PolicyContext};
 use crate::bgp::rib::rib_in::AdjRibIn;
 use crate::bgp::rib::rib_loc::{LocRib, LocRibConfig};
-use crate::bgp::rib::{AdjRibOut, PathAttrs, RouteKey, RouteSource};
+use crate::bgp::rib::{AdjRibOut, Path, PathAttrs, RouteKey, RoutePath, RouteSource};
 use crate::bgp::rpki::manager::{RpkiOp, RtrCacheConfig, RtrManager, RtrTransport, SshTransport};
 use crate::bgp::rpki::vrp::VrpTable;
 use crate::bgp::types::PeerDownReason;
@@ -530,6 +531,30 @@ pub(crate) fn bmp_route_format(peer_info: Option<&PeerInfo>) -> MessageFormat {
             use_4byte_asn: true,
             ..PRE_OPEN_FORMAT
         })
+}
+
+/// Route Monitoring UPDATEs for a peer's announcements, with the path IDs the
+/// peer sent (RFC 7854 Section 4.6, RFC 7911 Section 3).
+pub(crate) fn bmp_announce_updates(
+    announced: &[RoutePath],
+    format: MessageFormat,
+) -> Vec<UpdateMessage> {
+    // Encoding takes the path ID from local_path_id
+    let received: Vec<RoutePath> = announced
+        .iter()
+        .map(|route| {
+            let mut path = Path::clone(&route.path);
+            path.local_path_id = path.remote_path_id;
+            RoutePath {
+                key: route.key.clone(),
+                path: Arc::new(path),
+            }
+        })
+        .collect();
+    batch_announcements(&received, &format.add_path)
+        .iter()
+        .flat_map(|batch| batch.to_updates(format))
+        .collect()
 }
 
 pub struct BgpServer {
