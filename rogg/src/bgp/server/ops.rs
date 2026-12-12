@@ -29,7 +29,7 @@ use crate::bgp::wire::msg_open::OpenMessage;
 use crate::bgp::wire::msg_open_types::StaleFilter;
 use crate::bgp::wire::msg_route_refresh::RouteRefreshSubtype;
 use crate::bgp::wire::msg_update::NextHopAddr;
-use crate::bgp::wire::msg_update_types::AS_TRANS;
+use crate::bgp::wire::msg_update_types::{AsPathSegmentType, AS_TRANS};
 use crate::bgp::wire::multiprotocol::{Afi, AfiSafi, Safi};
 use crate::conf::bgp::{AddPathSend, MaxPrefixAction, MaxPrefixSetting, PeerConfig};
 use crate::net::{
@@ -871,6 +871,7 @@ impl BgpServer {
         withdraw_invalid_routes(&mut routes, |path| {
             (is_ebgp && peer_cfg.enforce_first_as && !check_first_as(path, peer_asn, peer_ip))
                 || is_next_hop_local(path, local_address)
+                || has_confed_segment(path)
                 || has_as_path_loop(path, local_asn)
                 || (!is_ebgp && has_route_reflector_loop(path, local_bgp_id, cluster_id))
         });
@@ -1110,6 +1111,17 @@ fn is_next_hop_local(path: &Path, local_address: Option<IpAddr>) -> bool {
         (NextHopAddr::Ipv6(nh), IpAddr::V6(local)) => nh == &local,
         _ => false,
     }
+}
+
+/// RFC 5065 Section 5: rogg has no confederation support, so AS_CONFED
+/// segments can only come from a misconfigured neighbor.
+fn has_confed_segment(path: &Path) -> bool {
+    path.as_path().iter().any(|seg| {
+        matches!(
+            seg.segment_type,
+            AsPathSegmentType::AsConfedSequence | AsPathSegmentType::AsConfedSet
+        )
+    })
 }
 
 /// RFC 4271 9.1.2: AS_PATH must not contain local ASN.
