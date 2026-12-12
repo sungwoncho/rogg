@@ -875,6 +875,63 @@ async fn test_rpki_no_data_available() {
     .await;
 }
 
+/// RFC 8210 Section 6: a Reset Query the cache never answers fails after the
+/// Retry Interval. The router drops the connection, reconnects and syncs.
+#[tokio::test]
+async fn test_rpki_unanswered_query_reconnects() {
+    let mut cache = FakeTcpCache::listen().await;
+    let (server1, server2) = setup_rpki_peer(
+        vec![RpkiCacheConfig {
+            address: cache.address(),
+            retry_interval: Some(1),
+            ..Default::default()
+        }],
+        65002,
+    )
+    .await;
+
+    // Accept the connection but never answer the Reset Query.
+    cache.accept().await;
+    cache.read_reset_query().await;
+
+    tokio::time::timeout(Duration::from_secs(10), cache.accept())
+        .await
+        .expect("router did not reconnect after an unanswered Reset Query");
+    cache.read_reset_query().await;
+    cache.send_vrps(&[vrp4(10, 0, 0, 0, 8, 24, 65002)]).await;
+
+    announce_and_verify_rpki(&server2, &server1, "10.0.0.0/24", RpkiValidation::RpkiValid).await;
+}
+
+/// An SSH server that accepts the connection and never sends its version
+/// string must not hold the cache session: setup gives up after the Retry
+/// Interval and the router reconnects.
+#[tokio::test]
+async fn test_rpki_ssh_stalled_handshake_reconnects() {
+    let mut cache = FakeSshCache::listen_stalling(1).await;
+    let (server1, server2) = setup_rpki_peer(
+        vec![RpkiCacheConfig {
+            address: cache.address().to_string(),
+            transport: TransportType::Ssh,
+            ssh_username: Some("test".to_string()),
+            ssh_private_key_file: Some(cache.client_key_path().to_string()),
+            retry_interval: Some(1),
+            ..Default::default()
+        }],
+        65002,
+    )
+    .await;
+
+    // The first connection stalls; the channel comes from the second one.
+    tokio::time::timeout(Duration::from_secs(10), cache.accept())
+        .await
+        .expect("router did not reconnect after a stalled SSH handshake");
+    cache.read_reset_query().await;
+    cache.send_vrps(&[vrp4(10, 0, 0, 0, 8, 24, 65002)]).await;
+
+    announce_and_verify_rpki(&server2, &server1, "10.0.0.0/24", RpkiValidation::RpkiValid).await;
+}
+
 /// RFC 8210 Section 5.1: Session ID mismatch in Cache Response.
 /// Router must flush all data and reset.
 #[tokio::test]

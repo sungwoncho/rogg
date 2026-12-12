@@ -250,6 +250,13 @@ pub struct FakeSshCache {
 
 impl FakeSshCache {
     pub async fn listen() -> Self {
+        Self::listen_stalling(0).await
+    }
+
+    /// Like `listen`, but the first `stalled` connections are accepted and
+    /// then held open without a word of SSH, like a server that hangs after
+    /// accepting.
+    pub async fn listen_stalling(stalled: usize) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap().to_string();
 
@@ -269,11 +276,16 @@ impl FakeSshCache {
         let (channel_tx, channel_rx) = tokio::sync::mpsc::channel(1);
 
         tokio::spawn(async move {
+            let mut held = Vec::new();
             loop {
                 let (socket, _) = match listener.accept().await {
                     Ok(conn) => conn,
                     Err(_) => break,
                 };
+                if held.len() < stalled {
+                    held.push(socket);
+                    continue;
+                }
                 let config = config.clone();
                 let channel_tx = channel_tx.clone();
                 tokio::spawn(async move {
