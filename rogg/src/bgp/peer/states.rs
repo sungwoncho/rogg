@@ -13,7 +13,7 @@
 // limitations under the License.
 
 use super::fsm::{BgpState, FsmEvent};
-use super::{Peer, PeerError, PeerOp, TcpConnection};
+use super::{Peer, PeerError, PeerOp, TcpConnection, INITIAL_HOLD_TIME};
 use crate::bgp::log::{debug, error, info};
 use crate::bgp::metrics;
 use crate::bgp::server::ops::ServerOp;
@@ -217,7 +217,18 @@ impl Peer {
             // Check if we transitioned out of OpenSent/OpenConfirm
             match self.fsm.state() {
                 BgpState::OpenSent | BgpState::OpenConfirm => {}
-                _ => return false,
+                state => {
+                    if let Some(candidate) = self.conn_pending.take() {
+                        if state == BgpState::Established {
+                            // RFC 4271 Section 6.8: a collision with an
+                            // Established session closes the new connection.
+                            info!(peer_ip = %peer_ip, "collision: session established, closing accepted connection");
+                            self.collision_event(metrics::COLLISION_DIALED_WINS_COUNT);
+                            Self::close_collision_loser(candidate);
+                        }
+                    }
+                    return false;
+                }
             }
         }
     }
@@ -274,19 +285,18 @@ impl Peer {
                 self.connection_ready().await;
                 true
             }
-            BgpState::Connect | BgpState::Active | BgpState::OpenSent
+            BgpState::Connect | BgpState::Active | BgpState::OpenSent | BgpState::OpenConfirm
                 if self.conn_dialed && self.conn_pending.is_none() =>
             {
-                // RFC 4271 6.8: hold as the collision candidate; the peer's
-                // first OPEN resolves it.
+                // RFC 4271 Section 6.8: hold as the collision candidate; the
+                // peer's first OPEN resolves it.
                 debug!(peer_ip = %self.addr, "collision: holding accepted connection");
                 self.collision_event(metrics::COLLISION_DETECTED_COUNT);
                 self.conn_pending = Some(TcpConnection::new(tcp_tx, tcp_rx));
                 false
             }
             BgpState::Connect | BgpState::Active | BgpState::OpenSent | BgpState::OpenConfirm => {
-                // Candidate already held, primary is itself accepted, or past
-                // the collision window (OpenConfirm)
+                // Candidate already held, or primary is itself accepted
                 debug!(peer_ip = %self.addr, "dropping accepted connection");
                 false
             }
@@ -297,6 +307,8 @@ impl Peer {
                     .as_ref()
                     .is_some_and(|gr| !gr.afi_safi_list.is_empty());
                 if !gr_negotiated {
+                    // RFC 4271 Section 6.8: a collision with an Established
+                    // session closes the new connection.
                     info!(peer_ip = %self.addr, "rejecting connection: session established without GR");
                     Self::reject_connection(tcp_tx, tcp_rx);
                     return false;
@@ -329,21 +341,44 @@ impl Peer {
         );
     }
 
-    /// The dialed connection won the collision: drop the candidate silently.
+    /// The dialed connection won the collision: close the candidate.
     pub(super) fn resolve_collision_dialed_wins(&mut self) {
-        info!(peer_ip = %self.addr, "collision: dialed connection wins, dropping accepted connection");
+        info!(peer_ip = %self.addr, "collision: dialed connection wins, closing accepted connection");
         self.collision_event(metrics::COLLISION_DIALED_WINS_COUNT);
-        self.conn_pending = None;
+        if let Some(candidate) = self.conn_pending.take() {
+            Self::close_collision_loser(candidate);
+        }
+    }
+
+    /// Close a connection that lost a collision with Cease/Connection
+    /// Collision Resolution (RFC 4271 Section 6.8, RFC 4486 Section 4), in a
+    /// background task so the write cannot block the peer loop.
+    fn close_collision_loser(mut conn: TcpConnection) {
+        tokio::spawn(async move {
+            let notif = NotificationMessage::new(
+                BgpError::Cease(CeaseSubcode::ConnectionCollisionResolution),
+                vec![],
+            );
+            let _ = conn.tx.write_all(&notif.serialize()).await;
+        });
     }
 
     /// Make the pending accepted connection the primary. Returns false if none
-    /// is held.
+    /// is held. From OpenConfirm, the handshake restarts in OpenSent on the
+    /// new connection.
     fn replace_conn_with_pending(&mut self) -> bool {
         let Some(pending) = self.conn_pending.take() else {
             return false;
         };
         self.conn = Some(pending);
         self.conn_dialed = false;
+        if self.fsm.state() == BgpState::OpenConfirm {
+            self.fsm.restart_open_sent();
+            self.fsm.timers.stop_keepalive_timer();
+            self.fsm.timers.set_initial_hold_time(INITIAL_HOLD_TIME);
+            self.fsm.timers.start_hold_timer();
+            self.notify_state_change();
+        }
         true
     }
 
@@ -438,12 +473,15 @@ impl Peer {
         self.conn_pending = None;
     }
 
-    /// Reject an accepted connection: send Cease/ConnectionRejected and close.
-    /// Runs in a background task to avoid blocking the peer loop on the write.
+    /// Reject an accepted connection: send Cease/Connection Collision
+    /// Resolution and close. Runs in a background task to avoid blocking the
+    /// peer loop on the write.
     pub(super) fn reject_connection(mut tcp_tx: OwnedWriteHalf, tcp_rx: OwnedReadHalf) {
         tokio::spawn(async move {
-            let notif =
-                NotificationMessage::new(BgpError::Cease(CeaseSubcode::ConnectionRejected), vec![]);
+            let notif = NotificationMessage::new(
+                BgpError::Cease(CeaseSubcode::ConnectionCollisionResolution),
+                vec![],
+            );
             let _ = tcp_tx.write_all(&notif.serialize()).await;
             drop(tcp_rx);
         });

@@ -151,22 +151,27 @@ All inbound-connection policy is one match in `on_conn_accepted`
   restart now, instead of making the peer wait out our idle hold.
 - Idle otherwise (admin down, manual stop): refuse (RFC 4271 8.2.2).
 - Connect / Active with no connection: adopt it.
-- Connect / Active / OpenSent, `conn` was dialed, nothing held yet: hold it
-  as `conn_pending`.
+- Connect / Active / OpenSent / OpenConfirm, `conn` was dialed, nothing held
+  yet: hold it as `conn_pending`.
 - Any other case up to OpenConfirm: drop it.
 - Established with graceful restart negotiated: adopt it and drop the old
   session without NOTIFICATION, so routes stay (RFC 4724). Without GR:
-  reject with CEASE (Connection Rejected).
+  close it with CEASE (Connection Collision Resolution).
 
 Resolution:
 
 1. The peer's first OPEN, on either connection, decides. The remote BGP ID is
    the same on both. `local_wins_collision` (`peer/messages.rs`): higher BGP
    ID wins. On a tie, higher ASN wins (RFC 6286).
-2. If we win, drop `conn_pending`. If we lose, send CEASE (Connection
-   Collision Resolution) on the dialed connection and promote `conn_pending`.
+2. The losing connection gets CEASE (Connection Collision Resolution). If we
+   win, that is `conn_pending`. If we lose, it is the dialed connection, and
+   `conn_pending` is promoted.
 3. If the dialed connection dies while a candidate is held, the candidate is
    promoted (`promote_pending_after_conn_loss`).
+4. A promoted candidate starts its handshake in OpenSent, even if the dialed
+   connection had reached OpenConfirm.
+5. If the dialed connection reaches Established first, `conn_pending` gets
+   CEASE (Connection Collision Resolution).
 
 ## RIB and ADD-PATH (RFC 7911)
 

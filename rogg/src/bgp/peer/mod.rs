@@ -385,6 +385,10 @@ impl From<PeerError> for Error {
 /// RFC 4271 8.1.1: Maximum IdleHoldTime for DampPeerOscillations backoff.
 const MAX_IDLE_HOLD_TIME: Duration = Duration::from_secs(120);
 
+/// Hold time while waiting for the peer's OPEN in OpenSent (RFC 4271 8.2.2
+/// suggests 4 minutes).
+const INITIAL_HOLD_TIME: Duration = Duration::from_secs(240);
+
 /// Operations that can be sent to a peer task
 pub enum PeerOp {
     SendUpdate(Vec<u8>),
