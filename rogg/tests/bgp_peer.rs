@@ -1835,6 +1835,60 @@ async fn test_graceful_restart_sweeps_stale() {
     }
 }
 
+/// RFC 4724 Section 4.2: the Restart Time bounds re-establishment only. Once
+/// the session is Established again, stale routes survive it.
+#[tokio::test]
+async fn test_graceful_restart_timer_cancelled_on_reestablish() {
+    let restart_time = 5u16;
+    let server = start_test_server(test_config(65001, 1)).await;
+    server
+        .client
+        .add_peer(
+            "127.0.0.2".to_string(),
+            Some(SessionConfig {
+                passive_mode: Some(true),
+                graceful_restart: Some(GracefulRestartConfig {
+                    enabled: Some(true),
+                    restart_time_secs: Some(restart_time as u32),
+                }),
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap();
+
+    let mut fake = FakePeer::connect_and_handshake(
+        Some("127.0.0.2"),
+        &server,
+        65002,
+        Ipv4Addr::new(2, 2, 2, 2),
+        Some(vec![build_gr_capability(restart_time, false)]),
+    )
+    .await;
+    poll_peer_established(&server, "127.0.0.2").await;
+    apply_import_accept_all(&server, "127.0.0.2").await;
+    fake_announce_prefix(&server, &mut fake, &[24, 10, 0, 0], "10.0.0.0/24").await;
+
+    drop(fake);
+    poll_peer_not_established(&server, "127.0.0.2").await;
+    let _fake = FakePeer::connect_and_handshake(
+        Some("127.0.0.2"),
+        &server,
+        65002,
+        Ipv4Addr::new(2, 2, 2, 2),
+        Some(vec![build_gr_capability(restart_time, true)]),
+    )
+    .await;
+    poll_peer_established(&server, "127.0.0.2").await;
+
+    poll_while(
+        || has_route(&server, "10.0.0.0/24"),
+        Duration::from_secs(restart_time as u64 + 1),
+        "stale route must survive the Restart Time while the session is up",
+    )
+    .await;
+}
+
 /// RFC 4724: GR reconnection - when the session is Established with GR and a
 /// new incoming connection arrives, the peer task adopts it: the old session
 /// is closed without NOTIFICATION so routes are preserved.
@@ -2447,6 +2501,36 @@ async fn test_split_capabilities_in_open() {
         u32::from(Ipv4Addr::new(2, 2, 2, 2)),
         RawOpenOptions {
             capabilities: Some(vec![mp_ipv4, four_byte_asn]),
+            ..Default::default()
+        },
+    );
+    peer.send_raw(&open).await;
+    peer.asn = 65002;
+
+    let _keepalive = peer.read_keepalive().await;
+    peer.send_keepalive().await;
+
+    poll_peers(&server, vec![peer.to_peer(BgpState::Established)]).await;
+}
+
+/// RFC 9072: an OPEN using the extended Optional Parameters format
+/// (255, type 255, two-octet lengths) is accepted and the session establishes.
+#[tokio::test]
+async fn test_extended_optional_params_in_open() {
+    let server = setup_server_with_passive_peer().await;
+    let mut peer = FakePeer::connect(None, &server).await;
+
+    let _server_open = peer.read_open().await;
+
+    let mp_ipv4 = vec![1, 4, 0, 1, 0, 1]; // Multiprotocol IPv4 Unicast
+    let four_byte_asn = build_capability_4byte_asn(65002);
+    let open = build_raw_open(
+        65002,
+        300,
+        u32::from(Ipv4Addr::new(2, 2, 2, 2)),
+        RawOpenOptions {
+            capabilities: Some(vec![mp_ipv4, four_byte_asn]),
+            extended_params: true,
             ..Default::default()
         },
     );

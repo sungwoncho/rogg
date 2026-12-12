@@ -213,7 +213,7 @@ fn create_open_message(
     let optional_params_len = optional_params
         .iter()
         .map(|p| 2 + p.param_len as usize) // type(1) + len(1) + value
-        .sum::<usize>() as u8;
+        .sum::<usize>() as u16;
 
     OpenMessage {
         version: 4,
@@ -664,6 +664,8 @@ impl Peer {
                           "ignoring BoRR received before EoR (RFC 7313)");
                     return;
                 }
+                // Routes received before BoRR must be marked stale by it.
+                self.flush_pending_routes();
                 let _ = self.server_tx.send(ServerOp::RouteRefreshBoRR {
                     peer_ip: self.addr,
                     afi,
