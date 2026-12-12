@@ -1765,6 +1765,17 @@ async fn test_apply_failure_no_revert() {
     assert!(result.is_err(), "commit with changed asn must fail");
     assert_metric(&server, "ConfigReloadFailureCount", &[], &[]).await;
 
+    // Service-level settings that running peers copy at spawn are rejected
+    // too, instead of being persisted but never applied.
+    let mut hold_change = before.clone();
+    hold_change.hold_time_secs = before.hold_time_secs + 30;
+    let result = server.commit_config(hold_change.to_conf_str()).await;
+    assert!(result.is_err(), "commit with changed hold-time must fail");
+    let mut cluster_change = before.clone();
+    cluster_change.cluster_id = Some(Ipv4Addr::new(10, 9, 9, 9));
+    let result = server.commit_config(cluster_change.to_conf_str()).await;
+    assert!(result.is_err(), "commit with changed cluster-id must fail");
+
     // rogg.conf unchanged; no snapshot rotation triggered by the failure.
     let after = server.read_conf();
     assert_eq!(after.bmp_servers.len(), 1);
@@ -1917,6 +1928,8 @@ async fn test_ggsh_set_then_commit_persists() {
             Setting::Asn(asn),
             Setting::RouterId(router_id),
             Setting::ListenAddr(listen_addr.clone()),
+            Setting::HoldTime(starting.hold_time_secs),
+            Setting::ConnectRetry(starting.connect_retry_secs),
             Setting::SysName("test-bgpgg-127.0.0.1".to_string()),
             Setting::SysDescr("test bgpgg router".to_string()),
         ],
