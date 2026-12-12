@@ -1462,13 +1462,11 @@ impl BgpConfig {
             })
             .collect();
 
-        // Prefix sets: emit only entries the grammar can express. Sets that
-        // become empty after filtering masklength-range entries are dropped.
         let prefix_lists = self
             .defined_sets
             .prefix_sets
             .iter()
-            .filter_map(prefix_set_to_block)
+            .map(prefix_set_to_block)
             .collect();
         let neighbor_sets = self
             .defined_sets
@@ -2307,7 +2305,7 @@ fn large_community_set_config_to_block(cfg: &LargeCommunitySetConfig) -> LargeCo
 /// Convert a runtime `PrefixSetConfig` into a `PrefixListBlock`. Entries
 /// whose `masklength_range` string fails to parse fall back to no range
 /// (rare; grammar accepts the same shapes the runtime emits).
-fn prefix_set_to_block(set: &PrefixSetConfig) -> Option<PrefixListBlock> {
+fn prefix_set_to_block(set: &PrefixSetConfig) -> PrefixListBlock {
     let prefixes: Vec<PrefixListEntry> = set
         .prefixes
         .iter()
@@ -2319,13 +2317,9 @@ fn prefix_set_to_block(set: &PrefixSetConfig) -> Option<PrefixListBlock> {
                 .and_then(runtime_to_masklength_range),
         })
         .collect();
-    if prefixes.is_empty() {
-        None
-    } else {
-        Some(PrefixListBlock {
-            name: set.name.clone(),
-            prefixes,
-        })
+    PrefixListBlock {
+        name: set.name.clone(),
+        prefixes,
     }
 }
 
@@ -2704,6 +2698,38 @@ service bgp {
             parsed_peer.export_policy_for(Afi::Ipv6, Safi::Unicast),
             peer.export_policy_for(Afi::Ipv6, Safi::Unicast)
         );
+    }
+
+    #[test]
+    fn test_unloadable_names_round_trip() {
+        // Empty prefix sets and names with whitespace must still render to
+        // text that parses back.
+        let input = "\
+service bgp {
+  asn 65001
+  router-id 1.1.1.1
+
+  policy \"no secret\" {
+    match \"my secret\" accept
+    default reject
+  }
+
+  prefix-list \"my secret\" {
+  }
+}";
+        let config = BgpConfig::from_conf_str(input).unwrap();
+        let reparsed = BgpConfig::from_conf_str(&config.to_conf_str()).unwrap();
+        assert_eq!(reparsed.policy_definitions[0].name, "no secret");
+        assert_eq!(
+            reparsed.policy_definitions[0].statements[0]
+                .conditions
+                .match_prefix_set
+                .as_ref()
+                .map(|m| m.set_name.as_str()),
+            Some("my secret")
+        );
+        assert_eq!(reparsed.defined_sets.prefix_sets[0].name, "my secret");
+        assert!(reparsed.defined_sets.prefix_sets[0].prefixes.is_empty());
     }
 
     #[test]
