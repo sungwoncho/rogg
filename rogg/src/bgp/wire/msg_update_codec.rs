@@ -115,7 +115,11 @@ pub(super) fn validate_attribute_length(
     Ok(())
 }
 
-pub(super) fn validate_well_known_mandatory_attributes(path_attributes: &[PathAttribute]) -> bool {
+/// `has_classic_nlri`: whether the classic NLRI field holds routes.
+pub(super) fn validate_well_known_mandatory_attributes(
+    path_attributes: &[PathAttribute],
+    has_classic_nlri: bool,
+) -> bool {
     let has_origin = path_attributes
         .iter()
         .any(|attr| matches!(attr.value, PathAttrValue::Origin(_)));
@@ -125,9 +129,6 @@ pub(super) fn validate_well_known_mandatory_attributes(path_attributes: &[PathAt
     let has_next_hop = path_attributes
         .iter()
         .any(|attr| matches!(attr.value, PathAttrValue::NextHop(_)));
-    let has_mp_reach = path_attributes
-        .iter()
-        .any(|attr| matches!(attr.value, PathAttrValue::MpReachNlri(_)));
 
     if !has_origin {
         warn!("missing ORIGIN attribute, treat-as-withdraw per RFC 7606");
@@ -139,9 +140,10 @@ pub(super) fn validate_well_known_mandatory_attributes(path_attributes: &[PathAt
         return false;
     }
 
-    // NEXT_HOP is required UNLESS MP_REACH_NLRI is present
-    if !has_next_hop && !has_mp_reach {
-        warn!("missing NEXT_HOP attribute, treat-as-withdraw per RFC 7606");
+    // RFC 4760 Section 3: NEXT_HOP is required when the classic NLRI field
+    // is not empty, even if MP_REACH_NLRI is present (RFC 7606 Section 3(d)).
+    if !has_next_hop && has_classic_nlri {
+        warn!("missing NEXT_HOP attribute, treat-as-withdraw");
         return false;
     }
 
@@ -902,21 +904,26 @@ impl PathAttrResult {
     }
 }
 
-/// The AFI/SAFI of an MP_REACH_NLRI or MP_UNREACH_NLRI attribute if it is
-/// known but not negotiated. Unknown codes are left to the attribute parser.
+/// The raw AFI and SAFI codes of an MP_REACH_NLRI or MP_UNREACH_NLRI
+/// attribute if they don't name a negotiated AFI/SAFI. Codes rogg doesn't
+/// know can't have been negotiated, so they count as unnegotiated too. An
+/// attribute too short to hold both codes is left to the attribute parser.
 fn unnegotiated_mp_afi_safi(
     attr_type: &AttrType,
     attr_data: &[u8],
     format: MessageFormat,
-) -> Option<AfiSafi> {
+) -> Option<(u16, u8)> {
     if !matches!(attr_type, AttrType::MpReachNlri | AttrType::MpUnreachNlri) {
         return None;
     }
     let mut reader = ByteReader::new(attr_data);
-    let afi = Afi::try_from(reader.u16().ok()?).ok()?;
-    let safi = Safi::try_from(reader.u8().ok()?).ok()?;
-    let afi_safi = AfiSafi::new(afi, safi);
-    (!format.afi_safis.contains(&afi_safi)).then_some(afi_safi)
+    let afi_code = reader.u16().ok()?;
+    let safi_code = reader.u8().ok()?;
+    let negotiated = match (Afi::try_from(afi_code), Safi::try_from(safi_code)) {
+        (Ok(afi), Ok(safi)) => format.afi_safis.contains(&AfiSafi::new(afi, safi)),
+        _ => false,
+    };
+    (!negotiated).then_some((afi_code, safi_code))
 }
 
 /// Read an attribute header: flags, type code and length (1 or 2 bytes,
@@ -1019,9 +1026,13 @@ pub(super) fn read_path_attribute(
                 return Ok((malformed_result, total_offset as u16));
             }
 
-            if let Some(afi_safi) = unnegotiated_mp_afi_safi(&attr_type, attr_data, format) {
-                warn!(type_code = attr_type_code, afi = ?afi_safi.afi, safi = ?afi_safi.safi,
-                      "discarding MP attribute for AFI/SAFI not negotiated per RFC 4760 Section 6");
+            if let Some((afi, safi)) = unnegotiated_mp_afi_safi(&attr_type, attr_data, format) {
+                warn!(
+                    type_code = attr_type_code,
+                    afi,
+                    safi,
+                    "discarding MP attribute for AFI/SAFI not negotiated per RFC 4760 Section 6"
+                );
                 return Ok((
                     PathAttrResult::Unnegotiated(attr_type_code),
                     total_offset as u16,
@@ -2339,6 +2350,25 @@ mod tests {
                     assert_eq!(err, attribute_length_error(), "{name}");
                 }
             }
+        }
+    }
+
+    #[test]
+    fn test_mp_reach_bad_next_hop_len() {
+        // (name, AFI, next hop length)
+        let cases: [(&str, u16, u8); 4] = [
+            ("ipv4 empty", 1, 0),
+            ("ipv4 short", 1, 3),
+            ("ipv6 empty", 2, 0),
+            ("ipv6 ipv4-sized", 2, 4),
+        ];
+        for (name, afi, next_hop_len) in cases {
+            let mut bytes = afi.to_be_bytes().to_vec();
+            bytes.extend([1, next_hop_len]); // SAFI unicast, next hop length
+            bytes.extend(vec![0; usize::from(next_hop_len)]);
+            bytes.push(0); // Reserved
+            let err = read_attr_mp_reach_nlri(&bytes, DEFAULT_FORMAT).unwrap_err();
+            assert_eq!(err, attribute_length_error(), "{name}");
         }
     }
 
