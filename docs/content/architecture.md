@@ -128,7 +128,8 @@ A dual-stack listener (`[::]`) reports an IPv4 session's address as
 
 With `damp_peer_oscillations`, the idle hold time grows on each consecutive
 down: `base * 2^count`, with the exponent capped at 6 and the result capped
-at 120s (`MAX_IDLE_HOLD_TIME`). Downs caused by collision resolution don't
+at 120s (`MAX_IDLE_HOLD_TIME`), or at the base when the base is larger, so
+damping never shortens the configured value. Downs caused by collision resolution don't
 count. See `get_idle_hold_time` in `peer/mod.rs`.
 
 ### Passive mode
@@ -175,9 +176,8 @@ Resolution:
   stale flag (graceful restart) and the RPKI state.
 - Path IDs come from `BitmapPathIdAllocator`.
 - Best path: `rank_paths` (`rib/path.rs`) keeps each route's paths best
-  first. MED only ranks paths from the same neighbor AS, so the pairwise
-  `Path::best_path_cmp` is not a total order over all paths. It sorts each
-  neighbor AS's paths, then merges their heads.
+  first. MED only compares paths from the same neighbor AS, so it sorts
+  each neighbor AS's paths, then merges them.
 - Each peer has its own `AdjRibOut` (`rib/rib_out.rs`), keyed by family,
   prefix and path ID. It records what was sent, so withdrawals are correct
   when paths change.
