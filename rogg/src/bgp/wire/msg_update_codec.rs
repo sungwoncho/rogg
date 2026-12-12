@@ -115,7 +115,11 @@ pub(super) fn validate_attribute_length(
     Ok(())
 }
 
-pub(super) fn validate_well_known_mandatory_attributes(path_attributes: &[PathAttribute]) -> bool {
+/// `has_classic_nlri`: whether the classic NLRI field holds routes.
+pub(super) fn validate_well_known_mandatory_attributes(
+    path_attributes: &[PathAttribute],
+    has_classic_nlri: bool,
+) -> bool {
     let has_origin = path_attributes
         .iter()
         .any(|attr| matches!(attr.value, PathAttrValue::Origin(_)));
@@ -125,9 +129,6 @@ pub(super) fn validate_well_known_mandatory_attributes(path_attributes: &[PathAt
     let has_next_hop = path_attributes
         .iter()
         .any(|attr| matches!(attr.value, PathAttrValue::NextHop(_)));
-    let has_mp_reach = path_attributes
-        .iter()
-        .any(|attr| matches!(attr.value, PathAttrValue::MpReachNlri(_)));
 
     if !has_origin {
         warn!("missing ORIGIN attribute, treat-as-withdraw per RFC 7606");
@@ -139,9 +140,10 @@ pub(super) fn validate_well_known_mandatory_attributes(path_attributes: &[PathAt
         return false;
     }
 
-    // NEXT_HOP is required UNLESS MP_REACH_NLRI is present
-    if !has_next_hop && !has_mp_reach {
-        warn!("missing NEXT_HOP attribute, treat-as-withdraw per RFC 7606");
+    // RFC 4760 Section 3: NEXT_HOP is required when the classic NLRI field
+    // is not empty, even if MP_REACH_NLRI is present (RFC 7606 Section 3(d)).
+    if !has_next_hop && has_classic_nlri {
+        warn!("missing NEXT_HOP attribute, treat-as-withdraw");
         return false;
     }
 
@@ -444,12 +446,20 @@ fn is_confed_segment(segment_type: AsPathSegmentType) -> bool {
     )
 }
 
-/// Count non-confederation ASNs in an AS path
+/// Path length of a segment per RFC 4271 Section 9.1.2.2: an AS_SET counts as one
+fn segment_length(segment: &AsPathSegment) -> usize {
+    match segment.segment_type {
+        AsPathSegmentType::AsSet => 1,
+        _ => segment.asn_list.len(),
+    }
+}
+
+/// Count non-confederation ASNs in an AS path, an AS_SET counting as one
 fn count_non_confed_asns(path: &AsPath) -> usize {
     path.segments
         .iter()
         .filter(|seg| !is_confed_segment(seg.segment_type))
-        .map(|seg| seg.asn_list.len())
+        .map(segment_length)
         .sum()
 }
 
@@ -483,6 +493,11 @@ pub fn merge_as_paths(as_path: &AsPath, as4_path: &AsPath) -> AsPath {
                 break;
             }
         } else if prepended < prepend_count {
+            if segment.segment_type == AsPathSegmentType::AsSet {
+                result_segments.push(segment.clone());
+                prepended += 1;
+                continue;
+            }
             let take_count = (prepend_count - prepended).min(segment.asn_list.len());
             if take_count > 0 {
                 result_segments.push(AsPathSegment {
@@ -2343,6 +2358,25 @@ mod tests {
     }
 
     #[test]
+    fn test_mp_reach_bad_next_hop_len() {
+        // (name, AFI, next hop length)
+        let cases: [(&str, u16, u8); 4] = [
+            ("ipv4 empty", 1, 0),
+            ("ipv4 short", 1, 3),
+            ("ipv6 empty", 2, 0),
+            ("ipv6 ipv4-sized", 2, 4),
+        ];
+        for (name, afi, next_hop_len) in cases {
+            let mut bytes = afi.to_be_bytes().to_vec();
+            bytes.extend([1, next_hop_len]); // SAFI unicast, next hop length
+            bytes.extend(vec![0; usize::from(next_hop_len)]);
+            bytes.push(0); // Reserved
+            let err = read_attr_mp_reach_nlri(&bytes, DEFAULT_FORMAT).unwrap_err();
+            assert_eq!(err, attribute_length_error(), "{name}");
+        }
+    }
+
+    #[test]
     fn test_mp_reach_ls_roundtrip() {
         let ls_entries = vec![build_ls_nlri(
             LsNlriType::Node,
@@ -2932,7 +2966,7 @@ mod tests {
 
     #[test]
     fn test_merge_as_paths() {
-        use AsPathSegmentType::{AsConfedSequence, AsSequence};
+        use AsPathSegmentType::{AsConfedSequence, AsSequence, AsSet};
 
         struct TestCase {
             name: &'static str,
@@ -2999,6 +3033,22 @@ mod tests {
                 expected: vec![(AsSequence, vec![100]), (AsSequence, vec![200, 300])],
             },
             TestCase {
+                name: "as_set counts as one",
+                as_path: vec![(AsSequence, vec![100, 23456]), (AsSet, vec![23456])],
+                as4_path: vec![(AsSequence, vec![200]), (AsSet, vec![300, 400])],
+                expected: vec![
+                    (AsSequence, vec![100]),
+                    (AsSequence, vec![200]),
+                    (AsSet, vec![300, 400]),
+                ],
+            },
+            TestCase {
+                name: "as_set prepended whole",
+                as_path: vec![(AsSet, vec![100, 23456]), (AsSequence, vec![23456])],
+                as4_path: vec![(AsSequence, vec![200])],
+                expected: vec![(AsSet, vec![100, 23456]), (AsSequence, vec![200])],
+            },
+            TestCase {
                 name: "as4_path with confed segments filtered",
                 as_path: vec![(AsSequence, vec![100, 200])],
                 as4_path: vec![(AsConfedSequence, vec![50]), (AsSequence, vec![200])],
@@ -3047,9 +3097,10 @@ mod tests {
             (AsPathSegmentType::AsSequence, vec![100, 200]),
             (AsPathSegmentType::AsConfedSet, vec![70]),
             (AsPathSegmentType::AsSequence, vec![300]),
+            (AsPathSegmentType::AsSet, vec![400, 500]),
         ]);
 
-        assert_eq!(count_non_confed_asns(&path), 3); // 100, 200, 300
+        assert_eq!(count_non_confed_asns(&path), 4); // 100, 200, 300, {400, 500}
     }
 
     #[test]
