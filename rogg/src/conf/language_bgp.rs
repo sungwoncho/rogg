@@ -1153,9 +1153,16 @@ fn parse_peer_block(
             _ => {
                 let value = take_word(tokens, pos);
                 finish_statement(tokens, pos)?;
-                settings.push(
-                    Setting::parse(&key, value.as_deref()).map_err(|msg| parse_err(line, msg))?,
-                );
+                let setting =
+                    Setting::parse(&key, value.as_deref()).map_err(|msg| parse_err(line, msg))?;
+                // Service-level settings would be silently ignored here.
+                if !PeerKey::all()
+                    .iter()
+                    .any(|peer_key| peer_key.as_str() == key)
+                {
+                    return Err(parse_err(line, format!("'{}' is not a peer setting", key)));
+                }
+                settings.push(setting);
             }
         }
     }
@@ -3104,6 +3111,14 @@ service bgp {
             (
                 "service bgp { peer x { weird-key x } }",
                 "unknown setting 'weird-key'",
+            ),
+            (
+                "service bgp { peer x { hold-time 9 } }",
+                "'hold-time' is not a peer setting",
+            ),
+            (
+                "service bgp { peer x { asn 65002 } }",
+                "'asn' is not a peer setting",
             ),
         ];
         for (input, expected) in cases {
