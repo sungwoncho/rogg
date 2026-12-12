@@ -835,8 +835,8 @@ impl BgpServer {
         let local_bgp_id = self.config.router_id;
         let cluster_id = self.config.cluster_id();
 
-        // Announcements for AFI/SAFI validation, before max-prefix drops any
-        let (announced, _) = PendingRoute::split(&routes);
+        // AFI/SAFI validation (RFC 4760 Section 7)
+        drop_unnegotiated_routes(peer, &mut routes, &negotiated_afi_safis);
 
         // Store routes in adj-rib-in in arrival order (RFC 4271 3.2: "unprocessed").
         // A new prefix over its family's max-prefix limit is dropped instead.
@@ -861,11 +861,6 @@ impl BgpServer {
                 true
             }
         });
-
-        // AFI/SAFI validation (RFC 4760 Section 7)
-        if !announced.is_empty() && !validate_afi_safi(peer, &announced, &negotiated_afi_safis) {
-            return;
-        }
 
         // Treat-as-withdraw routes that fail a check
         withdraw_invalid_routes(&mut routes, |path| {
@@ -1007,35 +1002,37 @@ impl BgpServer {
     }
 }
 
-/// Validate AFI/SAFI for announced routes against negotiated capabilities.
-/// Returns false if UPDATE should be ignored entirely.
-fn validate_afi_safi(
+/// Drop announcements in AFI/SAFIs not negotiated with the peer. The first
+/// one disables the family for the session and clears its adj-rib-in
+/// (RFC 4760 Section 7).
+fn drop_unnegotiated_routes(
     peer: &mut PeerInfo,
-    announced: &[RoutePath],
+    routes: &mut Vec<PendingRoute>,
     negotiated: &HashSet<AfiSafi>,
-) -> bool {
-    for pp in announced {
-        let afi_safi = pp.key.afi_safi();
-
+) {
+    routes.retain(|route| {
+        let PendingRoute::Announce(route_path) = route else {
+            return true;
+        };
+        let afi_safi = route_path.key.afi_safi();
         if peer.disabled_afi_safi.contains(&afi_safi) {
             return false;
         }
-
-        if !negotiated.is_empty() && !negotiated.contains(&afi_safi) {
-            warn!(
-                %afi_safi,
-                "received UPDATE for non-negotiated AFI/SAFI, disabling"
-            );
-            let drained = peer.adj_rib_in.drain_afi_safi(afi_safi);
-            if !drained.is_empty() {
-                warn!(%afi_safi, deleted_count = drained.len(),
-                      "cleared adj-rib-in for non-negotiated AFI/SAFI");
-            }
-            peer.disabled_afi_safi.insert(afi_safi);
-            return false;
+        if negotiated.is_empty() || negotiated.contains(&afi_safi) {
+            return true;
         }
-    }
-    true
+        warn!(
+            %afi_safi,
+            "received UPDATE for non-negotiated AFI/SAFI, disabling"
+        );
+        let drained = peer.adj_rib_in.drain_afi_safi(afi_safi);
+        if !drained.is_empty() {
+            warn!(%afi_safi, deleted_count = drained.len(),
+                  "cleared adj-rib-in for non-negotiated AFI/SAFI");
+        }
+        peer.disabled_afi_safi.insert(afi_safi);
+        false
+    });
 }
 
 /// RFC 4271 6.3: Check first AS in path matches peer ASN.
