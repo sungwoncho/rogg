@@ -115,7 +115,11 @@ pub(super) fn validate_attribute_length(
     Ok(())
 }
 
-pub(super) fn validate_well_known_mandatory_attributes(path_attributes: &[PathAttribute]) -> bool {
+/// `has_classic_nlri`: whether the classic NLRI field holds routes.
+pub(super) fn validate_well_known_mandatory_attributes(
+    path_attributes: &[PathAttribute],
+    has_classic_nlri: bool,
+) -> bool {
     let has_origin = path_attributes
         .iter()
         .any(|attr| matches!(attr.value, PathAttrValue::Origin(_)));
@@ -125,9 +129,6 @@ pub(super) fn validate_well_known_mandatory_attributes(path_attributes: &[PathAt
     let has_next_hop = path_attributes
         .iter()
         .any(|attr| matches!(attr.value, PathAttrValue::NextHop(_)));
-    let has_mp_reach = path_attributes
-        .iter()
-        .any(|attr| matches!(attr.value, PathAttrValue::MpReachNlri(_)));
 
     if !has_origin {
         warn!("missing ORIGIN attribute, treat-as-withdraw per RFC 7606");
@@ -139,9 +140,10 @@ pub(super) fn validate_well_known_mandatory_attributes(path_attributes: &[PathAt
         return false;
     }
 
-    // NEXT_HOP is required UNLESS MP_REACH_NLRI is present
-    if !has_next_hop && !has_mp_reach {
-        warn!("missing NEXT_HOP attribute, treat-as-withdraw per RFC 7606");
+    // RFC 4760 Section 3: NEXT_HOP is required when the classic NLRI field
+    // is not empty, even if MP_REACH_NLRI is present (RFC 7606 Section 3(d)).
+    if !has_next_hop && has_classic_nlri {
+        warn!("missing NEXT_HOP attribute, treat-as-withdraw");
         return false;
     }
 
@@ -979,7 +981,8 @@ pub(super) fn read_path_attribute(
     let attr_val = match known_type {
         Some(attr_type) => {
             // RFC 7606 Section 3(c): flag errors SHOULD use treat-as-withdraw,
-            // except ATOMIC_AGGREGATE/AGGREGATOR which use attribute-discard per Section 3(f).
+            // except ATOMIC_AGGREGATE/AGGREGATOR which use attribute-discard per Section 3(f),
+            // and AS4_PATH/AS4_AGGREGATOR, which RFC 6793 Section 6 says to discard.
             if let Err(err) =
                 validate_attribute_flags(attribute_flag.0, &attr_type, attr_type_code, attr_len)
             {
@@ -992,9 +995,10 @@ pub(super) fn read_path_attribute(
                     return Err(err);
                 }
                 let action = match attr_type_code {
-                    attr_type_code::ATOMIC_AGGREGATE | attr_type_code::AGGREGATOR => {
-                        PathAttrError::Discard
-                    }
+                    attr_type_code::ATOMIC_AGGREGATE
+                    | attr_type_code::AGGREGATOR
+                    | attr_type_code::AS4_PATH
+                    | attr_type_code::AS4_AGGREGATOR => PathAttrError::Discard,
                     _ => PathAttrError::TreatAsWithdraw,
                 };
                 return Ok((PathAttrResult::Malformed(action), total_offset as u16));
@@ -2339,6 +2343,25 @@ mod tests {
                     assert_eq!(err, attribute_length_error(), "{name}");
                 }
             }
+        }
+    }
+
+    #[test]
+    fn test_mp_reach_bad_next_hop_len() {
+        // (name, AFI, next hop length)
+        let cases: [(&str, u16, u8); 4] = [
+            ("ipv4 empty", 1, 0),
+            ("ipv4 short", 1, 3),
+            ("ipv6 empty", 2, 0),
+            ("ipv6 ipv4-sized", 2, 4),
+        ];
+        for (name, afi, next_hop_len) in cases {
+            let mut bytes = afi.to_be_bytes().to_vec();
+            bytes.extend([1, next_hop_len]); // SAFI unicast, next hop length
+            bytes.extend(vec![0; usize::from(next_hop_len)]);
+            bytes.push(0); // Reserved
+            let err = read_attr_mp_reach_nlri(&bytes, DEFAULT_FORMAT).unwrap_err();
+            assert_eq!(err, attribute_length_error(), "{name}");
         }
     }
 
