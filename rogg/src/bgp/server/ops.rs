@@ -39,7 +39,7 @@ use std::collections::{HashMap, HashSet};
 use std::net::{IpAddr, Ipv4Addr};
 use std::sync::Arc;
 use std::time::Instant;
-use tokio::sync::oneshot;
+use tokio::sync::{oneshot, OwnedSemaphorePermit};
 
 // Server operations sent from peer tasks to the main server loop
 pub enum ServerOp {
@@ -64,6 +64,9 @@ pub enum ServerOp {
     PeerUpdate {
         peer_ip: IpAddr,
         routes: Vec<PendingRoute>,
+        /// One of the peer's route update permits. Dropping the op returns
+        /// it.
+        permit: Option<OwnedSemaphorePermit>,
     },
     PeerDisconnected {
         peer_ip: IpAddr,
@@ -146,7 +149,11 @@ impl BgpServer {
             ServerOp::PeerHandshakeComplete { peer_ip, asn } => {
                 self.handle_peer_handshake_complete(peer_ip, asn);
             }
-            ServerOp::PeerUpdate { peer_ip, routes } => {
+            ServerOp::PeerUpdate {
+                peer_ip,
+                routes,
+                permit: _permit,
+            } => {
                 self.handle_peer_update(peer_ip, routes).await;
             }
             ServerOp::PeerConnectionInfo {
@@ -811,6 +818,11 @@ impl BgpServer {
         let local_bgp_id = self.config.router_id;
         let cluster_id = self.config.cluster_id();
 
+        // BMP Route Monitoring is pre-policy Adj-RIB-In (RFC 7854 Section 5): report
+        // what the peer sent and adj-rib-in holds, like the table dump does, not
+        // what survives validation below.
+        let mut bmp_routes = Vec::new();
+
         // Store routes in adj-rib-in in arrival order (RFC 4271 3.2:
         // "unprocessed"), treat-as-withdraw the ones that fail a check, then
         // apply import policy.
@@ -821,6 +833,7 @@ impl BgpServer {
             &mut routes,
             &limits,
             |routes| {
+                bmp_routes = routes.to_vec();
                 withdraw_invalid_routes(routes, |path| {
                     (is_ebgp
                         && peer_cfg.enforce_first_as
@@ -855,9 +868,8 @@ impl BgpServer {
         info!(%peer_ip, "UPDATE processing complete");
         self.propagate_routes(delta).await;
 
-        // BMP route monitoring (uses validated routes, not pre-validation snapshot)
         if let (Some(asn), Some(bgp_id)) = bmp_peer {
-            let (bmp_announced, bmp_withdrawn) = PendingRoute::split(&routes);
+            let (bmp_announced, bmp_withdrawn) = PendingRoute::split(&bmp_routes);
             self.send_bmp_route_monitoring(peer_ip, asn, bgp_id, &bmp_withdrawn, &bmp_announced);
         }
     }
