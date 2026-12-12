@@ -346,7 +346,7 @@ fn bgpd_bin_path() -> PathBuf {
     bin_path("ROGG_BGPD_BIN", "rogg-bgpd")
 }
 
-fn ggsh_bin_path() -> PathBuf {
+pub fn ggsh_bin_path() -> PathBuf {
     bin_path("GGSH_BIN", "ggsh")
 }
 
