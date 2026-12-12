@@ -58,6 +58,16 @@ pub struct GracefulRestartState {
     pub loc_rib_received: HashMap<AfiSafi, bool>,
 }
 
+impl Drop for GracefulRestartState {
+    /// A dropped JoinHandle leaves its task running; without this the timer of a
+    /// removed peer fires against the stale routes of a re-added one.
+    fn drop(&mut self) {
+        if let Some(timer) = self.restart_timer.take() {
+            timer.abort();
+        }
+    }
+}
+
 /// RFC 9494 Section 5: LLGR applies only to families we advertised it for.
 /// Stays Some if the peer sent the capability, so it still gets LLGR_STALE routes.
 fn negotiate_llgr(
@@ -704,6 +714,12 @@ impl Peer {
     /// the server drops the routes GR would have kept.
     fn set_manually_stopped(&mut self) {
         self.manually_stopped = true;
+        self.cancel_gr_restart_timer();
+    }
+
+    /// Abort the GR restart timer. Stale routes then wait for End-of-RIB
+    /// (RFC 4724 Section 4.2).
+    pub(super) fn cancel_gr_restart_timer(&mut self) {
         if let Some(timer) = self
             .gr_state
             .as_mut()
