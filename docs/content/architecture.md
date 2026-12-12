@@ -76,6 +76,14 @@ UPDATE messages, so `handle_peer_update` validates each attribute set
 (`Arc<PathAttrs>`, one per UPDATE) separately (`withdraw_invalid_routes`),
 not the batch as a whole.
 
+Each `PeerUpdate` carries an `UpdateCredit` that the server drops once it has
+processed the batch. While a peer has 2000 or more routes handed to the
+server and not yet processed (`UpdateBacklog`), its task stops reading the
+connection, so TCP flow control slows down a peer that sends faster than
+the server keeps up. Its routes then cannot pile up ahead of other peers'
+in the server's queue. Messages left unread meanwhile still count as
+received for the hold timer.
+
 ## NEXT_HOP on export
 
 `build_export_next_hop` in `peer/outgoing.rs` picks the NEXT_HOP of each
@@ -175,9 +183,8 @@ Resolution:
   stale flag (graceful restart) and the RPKI state.
 - Path IDs come from `BitmapPathIdAllocator`.
 - Best path: `rank_paths` (`rib/path.rs`) keeps each route's paths best
-  first. MED only ranks paths from the same neighbor AS, so the pairwise
-  `Path::best_path_cmp` is not a total order over all paths. It sorts each
-  neighbor AS's paths, then merges their heads.
+  first. MED only compares paths from the same neighbor AS, so it sorts
+  each neighbor AS's paths, then merges them.
 - Each peer has its own `AdjRibOut` (`rib/rib_out.rs`), keyed by family,
   prefix and path ID. It records what was sent, so withdrawals are correct
   when paths change.

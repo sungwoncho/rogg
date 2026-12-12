@@ -132,8 +132,13 @@ impl Peer {
         let mut flush_interval = tokio::time::interval(Duration::from_millis(10));
         flush_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
+        let backlog_drained = self.update_backlog.drained.clone();
+
         loop {
             let has_pending_routes = self.pending_route_count() > 0;
+            // Stop reading while the server is behind on this peer's routes:
+            // the read task's channel fills and TCP slows the peer down.
+            let backlogged = self.update_backlog.is_full();
             let conn = match self.conn.as_mut() {
                 Some(c) => c,
                 None => {
@@ -159,7 +164,7 @@ impl Peer {
             };
 
             tokio::select! {
-                result = conn.msg_rx.recv() => {
+                result = conn.msg_rx.recv(), if !backlogged => {
                     match result {
                         Some(Ok(bytes)) => {
                             let format = self.capabilities.receive_format(self.session_type);
@@ -361,7 +366,18 @@ impl Peer {
                     }
                 }
 
+                // The server processed some of this peer's routes
+                _ = backlog_drained.notified(), if backlogged => {}
+
                 _ = timer_interval.tick() => {
+                    // Messages waiting unread because of the backlog arrived
+                    // from the peer, so they count as received for the hold
+                    // timer (RFC 4271 Section 6.5); only rogg is behind.
+                    if backlogged
+                        && self.conn.as_ref().is_some_and(|c| !c.msg_rx.is_empty())
+                    {
+                        self.fsm.timers.reset_hold_timer();
+                    }
                     // Hold timer check
                     if self.fsm.timers.hold_timer_expired() {
                         error!(peer_ip = %peer_ip, "hold timer expired");
@@ -980,5 +996,91 @@ mod tests {
             assert_eq!(peer.statistics.update_sent, sent, "{name}: sent");
             assert_eq!(peer.send_queue.len(), queued, "{name}: queued");
         }
+    }
+
+    #[tokio::test]
+    async fn test_established_stops_reading_while_server_behind() {
+        // A peer that sends routes faster than the server processes them is
+        // not read further until the server catches up, so TCP slows it down
+        // instead of rogg queueing its routes without bound ahead of every
+        // other peer's.
+        use crate::bgp::peer::{PendingRoute, TcpConnection, UpdateBacklog};
+        use crate::bgp::server::ops::ServerOp;
+        use crate::bgp::wire::msg_update::UpdateMessage;
+        use crate::bgp::wire::msg_update_types::Nlri;
+        use crate::bgp::wire::DEFAULT_FORMAT;
+        use crate::net::{IpNetwork, Ipv4Net};
+        use std::net::Ipv4Addr;
+        use tokio::net::{TcpListener, TcpStream};
+
+        const ROUTES: usize = 20_000;
+
+        let mut peer = create_test_peer_with_state(BgpState::Established).await;
+        let (server_tx, mut server_rx) = mpsc::unbounded_channel();
+        peer.server_tx = server_tx;
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let client = TcpStream::connect(listener.local_addr().unwrap())
+            .await
+            .unwrap();
+        let (mut remote, _) = listener.accept().await.unwrap();
+        let (tcp_rx, tcp_tx) = client.into_split();
+        peer.conn = Some(TcpConnection::new(tcp_tx, tcp_rx));
+
+        let withdrawn: Vec<Nlri> = (0..ROUTES as u32)
+            .map(|i| Nlri {
+                prefix: IpNetwork::V4(Ipv4Net {
+                    address: Ipv4Addr::from(0x0a00_0000 + (i << 8)),
+                    prefix_length: 24,
+                }),
+                path_id: None,
+            })
+            .collect();
+        let updates = UpdateMessage::new_withdraws(withdrawn, DEFAULT_FORMAT);
+        let largest = updates
+            .iter()
+            .map(|u| u.withdrawn_routes().len())
+            .max()
+            .unwrap();
+        let _writer = tokio::spawn(async move {
+            for update in updates {
+                remote.write_all(&update.serialize()).await.unwrap();
+            }
+            // Keep the connection open.
+            std::future::pending::<()>().await;
+        });
+        let _peer_task = tokio::spawn(async move { peer.handle_established().await });
+
+        // The server is busy: hold every batch unprocessed.
+        let mut held = Vec::new();
+        let mut routes = 0;
+        while let Ok(Some(op)) = timeout(Duration::from_secs(1), server_rx.recv()).await {
+            if let ServerOp::PeerUpdate {
+                routes: batch,
+                credit,
+                ..
+            } = op
+            {
+                routes += batch.len();
+                held.push(credit);
+            }
+        }
+        assert!(
+            (UpdateBacklog::LIMIT..UpdateBacklog::LIMIT + largest).contains(&routes),
+            "peer handed {routes} routes to a server that processed none"
+        );
+
+        // The server catches up: the rest arrives.
+        drop(held);
+        while routes < ROUTES {
+            let op = timeout(Duration::from_secs(5), server_rx.recv())
+                .await
+                .expect("peer did not read again after the server caught up")
+                .unwrap();
+            if let ServerOp::PeerUpdate { routes: batch, .. } = op {
+                assert!(batch.iter().all(|r| matches!(r, PendingRoute::Withdraw(_))));
+                routes += batch.len();
+            }
+        }
+        assert_eq!(routes, ROUTES);
     }
 }
