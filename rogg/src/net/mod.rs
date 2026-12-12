@@ -342,8 +342,7 @@ pub async fn create_and_bind_tcp_socket(
         TcpSocket::new_v6()?
     };
 
-    // Bind to local address
-    socket.bind(local_addr)?;
+    socket.bind(bind_addr_for(local_addr, remote_addr))?;
 
     // Apply TCP MD5 key before connect
     #[cfg(any(target_os = "linux", target_os = "freebsd"))]
@@ -364,6 +363,21 @@ pub async fn create_and_bind_tcp_socket(
     }
 
     Ok(stream)
+}
+
+/// Local bind address for an outgoing connection. A configured address of
+/// another family than the remote cannot be bound, so use the remote
+/// family's unspecified address then.
+fn bind_addr_for(local_addr: SocketAddr, remote_addr: SocketAddr) -> SocketAddr {
+    if local_addr.is_ipv4() == remote_addr.is_ipv4() {
+        return local_addr;
+    }
+    let unspecified = if remote_addr.is_ipv4() {
+        IpAddr::V4(Ipv4Addr::UNSPECIFIED)
+    } else {
+        IpAddr::V6(Ipv6Addr::UNSPECIFIED)
+    };
+    SocketAddr::new(unspecified, local_addr.port())
 }
 
 /// Extract the peer IP address from a TcpStream.
@@ -486,6 +500,23 @@ mod tests {
 
         assert!(parse_sockaddr("invalid", 179).is_err());
         assert!(parse_sockaddr("999.999.999.999", 179).is_err());
+    }
+
+    #[test]
+    fn test_bind_addr_for() {
+        let v4_local: SocketAddr = "10.0.0.1:179".parse().unwrap();
+        let v6_local: SocketAddr = "[::]:179".parse().unwrap();
+        let v4_remote: SocketAddr = "10.0.0.2:179".parse().unwrap();
+        let v6_remote: SocketAddr = "[fe80::1]:179".parse().unwrap();
+        let cases = [
+            (v4_local, v4_remote, v4_local),
+            (v6_local, v6_remote, v6_local),
+            (v4_local, v6_remote, "[::]:179".parse().unwrap()),
+            (v6_local, v4_remote, "0.0.0.0:179".parse().unwrap()),
+        ];
+        for (local, remote, expected) in cases {
+            assert_eq!(bind_addr_for(local, remote), expected);
+        }
     }
 
     #[tokio::test]

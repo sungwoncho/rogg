@@ -1043,6 +1043,72 @@ async fn test_ipv6_peering() {
     poll_peer_stats(&server2, "::1", expected).await;
 }
 
+// A dual-stack listener ([::]) must match IPv4-configured peers, and a
+// listen-addr of another family than the peer must still dial it.
+#[tokio::test]
+async fn test_dual_stack_listen_addr() {
+    // (name, passive listen-addr, dialer listen-addr, peer address)
+    let cases = [
+        (
+            "v4 peer, [::] listener",
+            "[::]:0",
+            "127.0.0.1:0",
+            "127.0.0.1",
+        ),
+        ("v6 peer, v4 listen-addr", "[::1]:0", "127.0.0.1:0", "::1"),
+    ];
+    for (name, passive_listen, dialer_listen, peer_addr) in cases {
+        let passive = start_test_server(BgpConfig::new(
+            65001,
+            passive_listen,
+            Ipv4Addr::new(1, 1, 1, 1),
+            3,
+        ))
+        .await;
+        let dialer = start_test_server(BgpConfig::new(
+            65001,
+            dialer_listen,
+            Ipv4Addr::new(2, 2, 2, 2),
+            3,
+        ))
+        .await;
+
+        passive
+            .client
+            .add_peer(
+                peer_addr.to_string(),
+                Some(SessionConfig {
+                    passive_mode: Some(true),
+                    ..Default::default()
+                }),
+            )
+            .await
+            .unwrap();
+        dialer
+            .client
+            .add_peer(
+                peer_addr.to_string(),
+                Some(SessionConfig {
+                    port: Some(passive.bgp_port as u32),
+                    ..Default::default()
+                }),
+            )
+            .await
+            .unwrap();
+
+        poll_until(
+            || async {
+                let peers = dialer.client.get_peers().await.unwrap_or_default();
+                peers
+                    .iter()
+                    .any(|peer| peer.state == BgpState::Established as i32)
+            },
+            &format!("Timeout waiting for peering: {name}"),
+        )
+        .await;
+    }
+}
+
 // Table-driven test for soft reset combinations
 #[tokio::test]
 async fn test_reset_peer_soft() {
@@ -1833,6 +1899,60 @@ async fn test_graceful_restart_sweeps_stale() {
         )
         .await;
     }
+}
+
+/// RFC 4724 Section 4.2: the Restart Time bounds re-establishment only. Once
+/// the session is Established again, stale routes survive it.
+#[tokio::test]
+async fn test_graceful_restart_timer_cancelled_on_reestablish() {
+    let restart_time = 5u16;
+    let server = start_test_server(test_config(65001, 1)).await;
+    server
+        .client
+        .add_peer(
+            "127.0.0.2".to_string(),
+            Some(SessionConfig {
+                passive_mode: Some(true),
+                graceful_restart: Some(GracefulRestartConfig {
+                    enabled: Some(true),
+                    restart_time_secs: Some(restart_time as u32),
+                }),
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap();
+
+    let mut fake = FakePeer::connect_and_handshake(
+        Some("127.0.0.2"),
+        &server,
+        65002,
+        Ipv4Addr::new(2, 2, 2, 2),
+        Some(vec![build_gr_capability(restart_time, false)]),
+    )
+    .await;
+    poll_peer_established(&server, "127.0.0.2").await;
+    apply_import_accept_all(&server, "127.0.0.2").await;
+    fake_announce_prefix(&server, &mut fake, &[24, 10, 0, 0], "10.0.0.0/24").await;
+
+    drop(fake);
+    poll_peer_not_established(&server, "127.0.0.2").await;
+    let _fake = FakePeer::connect_and_handshake(
+        Some("127.0.0.2"),
+        &server,
+        65002,
+        Ipv4Addr::new(2, 2, 2, 2),
+        Some(vec![build_gr_capability(restart_time, true)]),
+    )
+    .await;
+    poll_peer_established(&server, "127.0.0.2").await;
+
+    poll_while(
+        || has_route(&server, "10.0.0.0/24"),
+        Duration::from_secs(restart_time as u64 + 1),
+        "stale route must survive the Restart Time while the session is up",
+    )
+    .await;
 }
 
 /// RFC 4724: GR reconnection - when the session is Established with GR and a
