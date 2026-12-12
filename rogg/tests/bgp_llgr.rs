@@ -785,6 +785,55 @@ async fn test_consecutive_restart() {
     }
 }
 
+/// RFC 9494 Section 4.2: a second GR timer expiry must not restart the running
+/// LLST timer. First deadline is ~5s from the drop (1s GR + 4s LLST).
+#[tokio::test]
+async fn test_llgr_timer_kept_across_second_gr_expiry() {
+    let (server, mut fake) = setup_llgr(1, 4).await;
+    announce_default_route(&server, &mut fake, Ipv4Addr::new(127, 0, 0, 2)).await;
+
+    let start = std::time::Instant::now();
+    drop(fake.stream.take());
+    poll_llgr_stale(&server, "10.0.0.0/24").await;
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    poll_peer_not_established(&server, "127.0.0.2").await;
+
+    // Second session resets before EoR; its GR timer expires inside the LLST window.
+    let mut fake2 = FakePeer::connect(Some("127.0.0.2"), &server).await;
+    fake2.read_open().await;
+    // LLGR F-bit set so reconnecting does not sweep the stale routes.
+    let open = build_raw_open(
+        65002,
+        90,
+        u32::from(Ipv4Addr::new(2, 2, 2, 2)),
+        RawOpenOptions {
+            capabilities: Some(vec![
+                build_multiprotocol_capability_ipv4_unicast(),
+                build_gr_capability(1, false),
+                build_llgr_capability(true, 4),
+            ]),
+            ..Default::default()
+        },
+    );
+    fake2.send_raw(&open).await;
+    fake2.asn = 65002;
+    fake2.send_keepalive().await;
+    fake2.read_keepalive().await;
+    drop(fake2.stream.take());
+
+    poll_routes_swept(
+        &server,
+        "Route should be swept at the original LLST deadline",
+        Duration::from_secs(8),
+    )
+    .await;
+    assert!(
+        start.elapsed() < Duration::from_millis(6500),
+        "LLST timer was restarted by the second GR expiry: {:?}",
+        start.elapsed()
+    );
+}
+
 #[tokio::test]
 async fn test_disable_peer_flushes_stale_routes() {
     // (phase, gr_restart_time, llgr_stale_time)
