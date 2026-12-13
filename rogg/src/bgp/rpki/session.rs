@@ -66,6 +66,10 @@ pub struct CacheSession {
     local_vrps: HashSet<Vrp>,
     /// True when inside a CacheResponse..EndOfData sync cycle.
     syncing: bool,
+    /// True from sending a query until its response ends.
+    query_outstanding: bool,
+    /// Newest Serial Notify received while a query was outstanding.
+    deferred_notify: Option<Serial>,
     /// Pending announcements in current sync cycle.
     pending_announced: HashSet<Vrp>,
     /// Pending withdrawals in current sync cycle.
@@ -98,6 +102,8 @@ impl CacheSession {
             reconnect_delay: Duration::from_secs(1),
             local_vrps: HashSet::new(),
             syncing: false,
+            query_outstanding: false,
+            deferred_notify: None,
             pending_announced: HashSet::new(),
             pending_withdrawn: HashSet::new(),
             refresh_deadline: Instant::now() + Duration::from_secs(refresh_interval),
@@ -312,6 +318,8 @@ impl CacheSession {
 
         let mut rtr_reader = RtrReader::new(reader);
         self.syncing = false;
+        self.query_outstanding = true;
+        self.deferred_notify = None;
         self.refresh_deadline = Instant::now() + Duration::from_secs(self.refresh_interval);
         self.expire_deadline = Instant::now() + Duration::from_secs(self.expire_interval);
 
@@ -346,13 +354,16 @@ impl CacheSession {
 
                 // Refresh timer -> send Serial Query
                 _ = time::sleep_until(self.refresh_deadline) => {
-                    if let (Some(session_id), Some(serial)) = (self.session_id, self.serial_number) {
+                    // One query at a time: End of Data restarts the timer.
+                    if self.query_outstanding {
+                        debug!(%addr, "refresh timer fired during a response, not querying");
+                    } else if let (Some(session_id), Some(serial)) = (self.session_id, self.serial_number) {
                         let query = Message::SerialQuery(SerialQuery { session_id, serial });
                         if let Err(err) = writer.write_all(&query.serialize()).await {
                             warn!(%addr, %err, "failed to send serial query");
                             return SessionResult::Disconnected;
                         }
-                        self.syncing = false;
+                        self.query_outstanding = true;
                         debug!(%addr, ?serial, "sent refresh serial query");
                     }
                     self.refresh_deadline = Instant::now() + Duration::from_secs(self.refresh_interval);
@@ -445,13 +456,35 @@ impl CacheSession {
             }
         }
 
+        if self.query_outstanding {
+            // RFC 8210 Section 5.2: ignored during startup. Otherwise
+            // queried for once the current response ends.
+            if self.has_serial()
+                && self
+                    .deferred_notify
+                    .is_none_or(|deferred| deferred < notify.serial)
+            {
+                self.deferred_notify = Some(notify.serial);
+            }
+            debug!(%addr, "serial notify during a response, deferring");
+            return None;
+        }
+
+        self.send_query(writer).await
+    }
+
+    /// Send a Reset or Serial Query for the current state.
+    async fn send_query<W: AsyncWriteExt + Unpin>(
+        &mut self,
+        writer: &mut W,
+    ) -> Option<SessionResult> {
         let query = self.build_query();
         if let Err(err) = writer.write_all(&query.serialize()).await {
-            warn!(%addr, %err, "failed to send query after serial notify");
+            warn!(addr = %self.config.address, %err, "failed to send query");
             self.reset_session();
             return Some(SessionResult::Disconnected);
         }
-        self.syncing = false;
+        self.query_outstanding = true;
         None
     }
 
@@ -587,6 +620,7 @@ impl CacheSession {
                 .await;
         }
         self.syncing = false;
+        self.query_outstanding = false;
 
         let (refresh, retry, expire) = eod.get_timers();
         self.refresh_interval = self.config.refresh_interval.unwrap_or(refresh);
@@ -624,15 +658,22 @@ impl CacheSession {
         self.refresh_deadline = Instant::now() + Duration::from_secs(self.refresh_interval);
         self.expire_deadline = Instant::now() + Duration::from_secs(self.expire_interval);
 
+        if let Some(notified) = self.deferred_notify.take() {
+            if notified > eod.serial {
+                return self.send_query(writer).await;
+            }
+        }
         None
     }
 
-    fn handle_msg_error_report(&self, report: ErrorReport) -> Option<SessionResult> {
+    fn handle_msg_error_report(&mut self, report: ErrorReport) -> Option<SessionResult> {
         let addr = self.config.address;
         // Never send Error Report in response to Error Report (RFC 8210)
         match report.error_code {
             ErrorCode::NoDataAvailable => {
                 info!(%addr, "cache has no data available, will retry");
+                self.query_outstanding = false;
+                self.deferred_notify = None;
                 None
             }
             _ => {
@@ -664,6 +705,8 @@ impl CacheSession {
             return Some(SessionResult::Disconnected);
         }
         self.syncing = false;
+        self.query_outstanding = true;
+        self.deferred_notify = None;
         None
     }
 
