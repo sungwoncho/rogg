@@ -245,6 +245,18 @@ pub fn interface_ipv6_for_ipv4(local: Ipv4Addr) -> Option<Ipv6Addr> {
     select_interface_ipv6(&interface_addrs().ok()?, local)
 }
 
+/// Our IPv6 next hop on a session from `local`. On a link-local session, the
+/// first usable address on `interface` (RFC 2545 Section 3), else `local`.
+pub fn session_global_ipv6(local: Ipv6Addr, interface: Option<&str>) -> Ipv6Addr {
+    match interface {
+        Some(interface) if local.is_unicast_link_local() => interface_addrs()
+            .ok()
+            .and_then(|addrs| select_named_interface_ipv6(&addrs, interface))
+            .unwrap_or(local),
+        _ => local,
+    }
+}
+
 /// The first IPv4 address usable as a next hop on the interface that has
 /// `local`. Used as our next hop for IPv4 routes sent over an IPv6 session.
 pub fn interface_ipv4_for_ipv6(local: Ipv6Addr) -> Option<Ipv4Addr> {
@@ -254,6 +266,13 @@ pub fn interface_ipv4_for_ipv6(local: Ipv6Addr) -> Option<Ipv4Addr> {
 fn select_interface_ipv6(addrs: &[(String, IpAddr)], local: Ipv4Addr) -> Option<Ipv6Addr> {
     same_interface(addrs, IpAddr::V4(local)).find_map(|addr| match addr {
         IpAddr::V6(v6) if is_usable_ipv6_next_hop(&v6) => Some(v6),
+        _ => None,
+    })
+}
+
+fn select_named_interface_ipv6(addrs: &[(String, IpAddr)], interface: &str) -> Option<Ipv6Addr> {
+    addrs.iter().find_map(|(name, addr)| match addr {
+        IpAddr::V6(v6) if name == interface && is_usable_ipv6_next_hop(v6) => Some(*v6),
         _ => None,
     })
 }
@@ -687,6 +706,51 @@ mod tests {
                 "{local}"
             );
         }
+    }
+
+    #[test]
+    fn test_select_named_interface_ipv6() {
+        let addrs: Vec<(String, IpAddr)> = [
+            ("lo", "::1"),
+            ("eth0", "fe80::1"),
+            ("eth0", "::ffff:10.0.0.1"),
+            ("eth0", "2001:db8::1"),
+            ("eth0", "2001:db8::2"),
+            ("eth1", "2001:db8:1::1"),
+            ("eth2", "10.0.2.1"),
+            ("eth2", "fe80::2"),
+        ]
+        .iter()
+        .map(|(name, addr)| (name.to_string(), addr.parse().unwrap()))
+        .collect();
+
+        let cases = [
+            ("eth0", Some("2001:db8::1")),
+            ("eth1", Some("2001:db8:1::1")),
+            ("eth2", None), // link-local only
+            ("lo", None),   // loopback only
+            ("eth9", None), // no such interface
+        ];
+        for (interface, expected) in cases {
+            let expected = expected.map(|addr| addr.parse::<Ipv6Addr>().unwrap());
+            assert_eq!(
+                select_named_interface_ipv6(&addrs, interface),
+                expected,
+                "{interface}"
+            );
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn test_session_global_ipv6_fallback() {
+        // A global session address is used as is, whatever the interface.
+        let local: Ipv6Addr = "2001:db8::9".parse().unwrap();
+        assert_eq!(session_global_ipv6(local, Some("lo")), local);
+        assert_eq!(session_global_ipv6(local, None), local);
+        // A link-local one is kept when the interface has no global address.
+        let link_local: Ipv6Addr = "fe80::9".parse().unwrap();
+        assert_eq!(session_global_ipv6(link_local, Some("lo")), link_local);
     }
 
     #[cfg(target_os = "linux")]

@@ -34,7 +34,8 @@ use crate::bgp::wire::msg_update::NextHopAddr;
 use crate::bgp::wire::multiprotocol::{Afi, AfiSafi, Safi};
 use crate::conf::bgp::{AddPathSend, MaxPrefixAction, MaxPrefixSetting, PeerConfig};
 use crate::net::{
-    get_interface_link_local, interface_ipv4_for_ipv6, interface_ipv6_for_ipv4, IpNetwork,
+    get_interface_link_local, interface_ipv4_for_ipv6, interface_ipv6_for_ipv4,
+    session_global_ipv6, IpNetwork,
 };
 use crate::telemetry::{MetricRecord, Unit};
 use std::collections::{HashMap, HashSet};
@@ -342,14 +343,17 @@ impl BgpServer {
         received_open: OpenMessage,
         negotiated_capabilities: PeerCapabilities,
     ) {
-        let local_link_local = self
+        let interface = self
             .config
             .find_peer(peer_ip)
-            .and_then(|cfg| cfg.interface.as_ref())
-            .and_then(|iface| get_interface_link_local(iface).ok());
+            .and_then(|cfg| cfg.interface.as_deref());
+        let local_link_local = interface.and_then(|iface| get_interface_link_local(iface).ok());
         let (local_ipv4, local_ipv6) = match local_addr {
             IpAddr::V4(local) => (Some(local), interface_ipv6_for_ipv4(local)),
-            IpAddr::V6(local) => (interface_ipv4_for_ipv6(local), Some(local)),
+            IpAddr::V6(local) => (
+                interface_ipv4_for_ipv6(local),
+                Some(session_global_ipv6(local, interface)),
+            ),
         };
 
         if let Some(peer) = self.peers.get_mut(&peer_ip) {
