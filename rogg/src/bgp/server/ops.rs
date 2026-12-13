@@ -381,7 +381,15 @@ impl BgpServer {
         peer.rr_stale_timers.cancel_all();
         info!(%peer_ip, ?gr_afi_safis, "peer session ended");
 
-        // RFC 4724 Section 4.2: only families in the GR capability are retained
+        // RFC 4724 Section 4.2: only families in the GR capability are
+        // retained. The others lose their LLGR timers with their routes.
+        if let Some(peer_info) = self.peers.get_mut(&peer_ip) {
+            for afi_safi in peer_info.llgr_timers.keys() {
+                if !gr_afi_safis.contains(&afi_safi) {
+                    peer_info.llgr_timers.cancel(&afi_safi);
+                }
+            }
+        }
         let delta = self.rib.retain_families(peer_ip, &gr_afi_safis);
         self.propagate_routes(delta).await;
 
@@ -688,12 +696,7 @@ impl BgpServer {
             let _ = tx.send(PeerOp::AutomaticStop(CeaseSubcode::MaxPrefixesReached));
         }
 
-        // Remove the peer's routes and propagate withdrawals
-        if let Some(peer_info) = self.peers.get_mut(&peer_ip) {
-            peer_info.gr_stale_afi_safis.clear();
-        }
-        let delta = self.rib.remove_peer(peer_ip);
-        self.propagate_routes(delta).await;
+        self.remove_peer_routes(peer_ip).await;
 
         // BMP PeerDown
         if let Some((peer_as, peer_bgp_id, use_4byte_asn)) = bmp_info {
