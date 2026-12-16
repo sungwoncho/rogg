@@ -40,6 +40,7 @@ use std::time::{Duration, Instant};
 use crate::bgp::metrics;
 use crate::telemetry::{MetricRecord, Unit, Value};
 use collision::PendingConn;
+use state_connect::Dial;
 use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::sync::{mpsc, oneshot, Semaphore};
 use tokio::task::JoinHandle;
@@ -535,6 +536,8 @@ pub struct Peer {
     conn_pending: Option<PendingConn>,
     /// True if `conn` was initiated by us (dialed), false if accepted.
     conn_dialed: bool,
+    /// Our dial, still in flight after we went on with an accepted connection.
+    dial: Option<Dial>,
     peer_rx: mpsc::UnboundedReceiver<PeerOp>,
     server_tx: mpsc::UnboundedSender<ServerOp>,
     /// Local router configuration
@@ -600,6 +603,7 @@ impl Peer {
             conn: None,
             conn_pending: None,
             conn_dialed: false,
+            dial: None,
             asn: None,
             bgp_id: None,
             session_type: None,
@@ -855,6 +859,7 @@ impl Peer {
         self.conn = None;
         self.conn_pending = None;
         self.conn_dialed = false;
+        self.dial = None;
         self.established_at = None;
         // MRAI state belongs to the session (RFC 4271 Section 8.2.2).
         self.send_queue.clear();
@@ -1165,6 +1170,7 @@ pub mod test_helpers {
             conn: Some(TcpConnection::new(tcp_tx, tcp_rx)),
             conn_pending: None,
             conn_dialed: false,
+            dial: None,
             asn: Some(65001),
             bgp_id: Some(std::net::Ipv4Addr::new(10, 0, 0, 1)),
             session_type: Some(SessionType::Ebgp),
