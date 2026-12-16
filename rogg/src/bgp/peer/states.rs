@@ -460,6 +460,7 @@ pub(super) mod tests {
             consecutive_down_count: 0,
             capabilities_suppressed: false,
             manually_stopped: false,
+            no_common_family: false,
             established_at: None,
             session: 0,
             mrai_interval: Duration::from_secs(0),
