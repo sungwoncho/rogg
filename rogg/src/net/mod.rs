@@ -14,8 +14,10 @@
 
 use std::ffi::{CStr, CString};
 use std::io;
+use std::mem;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV6};
 use std::ptr;
+use std::slice;
 use tokio::net::{TcpListener, TcpSocket, TcpStream};
 
 use std::os::unix::io::AsRawFd;
@@ -190,6 +192,15 @@ pub fn ipv6_from_sockaddr(addr: SocketAddr) -> Option<Ipv6Addr> {
 
 /// List (interface name, address) for every IPv4 and IPv6 address on the host.
 fn interface_addrs() -> io::Result<Vec<(String, IpAddr)>> {
+    Ok(interface_nets()?
+        .into_iter()
+        .map(|(name, addr, _)| (name, addr))
+        .collect())
+}
+
+/// List (interface name, address, prefix length) for every IPv4 and IPv6
+/// address on the host.
+fn interface_nets() -> io::Result<Vec<(String, IpAddr, u32)>> {
     let mut addrs: *mut libc::ifaddrs = ptr::null_mut();
     if unsafe { libc::getifaddrs(&mut addrs) } != 0 {
         return Err(io::Error::last_os_error());
@@ -207,20 +218,59 @@ fn interface_addrs() -> io::Result<Vec<(String, IpAddr)>> {
             continue;
         };
         let family = unsafe { (*entry.ifa_addr).sa_family } as i32;
-        let addr = if family == libc::AF_INET {
+        let has_mask = !entry.ifa_netmask.is_null();
+        let (addr, prefix_len) = if family == libc::AF_INET {
             let sockaddr = unsafe { &*(entry.ifa_addr as *const libc::sockaddr_in) };
-            IpAddr::V4(Ipv4Addr::from(u32::from_be(sockaddr.sin_addr.s_addr)))
+            let addr = Ipv4Addr::from(u32::from_be(sockaddr.sin_addr.s_addr));
+            let prefix_len = if has_mask {
+                unsafe { netmask_prefix_len(entry.ifa_netmask, SIN_ADDR_OFFSET, 4) }
+            } else {
+                32
+            };
+            (IpAddr::V4(addr), prefix_len)
         } else if family == libc::AF_INET6 {
             let sockaddr = unsafe { &*(entry.ifa_addr as *const libc::sockaddr_in6) };
-            IpAddr::V6(Ipv6Addr::from(sockaddr.sin6_addr.s6_addr))
+            let addr = Ipv6Addr::from(sockaddr.sin6_addr.s6_addr);
+            let prefix_len = if has_mask {
+                unsafe { netmask_prefix_len(entry.ifa_netmask, SIN6_ADDR_OFFSET, 16) }
+            } else {
+                128
+            };
+            (IpAddr::V6(addr), prefix_len)
         } else {
             continue;
         };
-        result.push((name.to_string(), addr));
+        result.push((name.to_string(), addr, prefix_len));
     }
 
     unsafe { libc::freeifaddrs(addrs) };
     Ok(result)
+}
+
+const SIN_ADDR_OFFSET: usize = mem::offset_of!(libc::sockaddr_in, sin_addr);
+const SIN6_ADDR_OFFSET: usize = mem::offset_of!(libc::sockaddr_in6, sin6_addr);
+
+/// Prefix length of an interface netmask whose address bytes start at
+/// `offset`. BSD may cut a netmask sockaddr short of its zero bytes (sa_len).
+///
+/// # Safety
+/// `mask` must point to a netmask sockaddr from getifaddrs.
+unsafe fn netmask_prefix_len(mask: *const libc::sockaddr, offset: usize, addr_len: usize) -> u32 {
+    #[cfg(target_os = "freebsd")]
+    let len = usize::from(unsafe { (*mask).sa_len })
+        .saturating_sub(offset)
+        .min(addr_len);
+    #[cfg(not(target_os = "freebsd"))]
+    let len = addr_len;
+    let bytes = unsafe { slice::from_raw_parts(mask.cast::<u8>().add(offset), len) };
+    let mut prefix_len = 0;
+    for byte in bytes {
+        prefix_len += byte.leading_ones();
+        if *byte != 0xff {
+            break;
+        }
+    }
+    prefix_len
 }
 
 /// Look up the link-local IPv6 address (fe80::/10) on a named interface.
@@ -249,6 +299,41 @@ pub fn interface_ipv6_for_ipv4(local: Ipv4Addr) -> Option<Ipv6Addr> {
 /// `local`. Used as our next hop for IPv4 routes sent over an IPv6 session.
 pub fn interface_ipv4_for_ipv6(local: Ipv6Addr) -> Option<Ipv4Addr> {
     select_interface_ipv4(&interface_addrs().ok()?, local)
+}
+
+/// Our link-local address for `peer` on an IPv6 session from global address
+/// `local`: the link-local address of the interface that has `local`, when
+/// `peer` is in one of that interface's subnets (RFC 2545 Section 3).
+pub fn link_local_for_peer(local: Ipv6Addr, peer: Ipv6Addr) -> Option<Ipv6Addr> {
+    select_link_local_for_peer(&interface_nets().ok()?, local, peer)
+}
+
+fn select_link_local_for_peer(
+    nets: &[(String, IpAddr, u32)],
+    local: Ipv6Addr,
+    peer: Ipv6Addr,
+) -> Option<Ipv6Addr> {
+    if local.is_unicast_link_local() || peer.is_unicast_link_local() {
+        return None;
+    }
+    let interface = nets
+        .iter()
+        .find(|(_, addr, _)| *addr == IpAddr::V6(local))
+        .map(|(name, _, _)| name)?;
+    let on_link = nets.iter().any(|(name, addr, prefix_len)| match addr {
+        IpAddr::V6(addr) if name == interface && *prefix_len < 128 => {
+            let mask = u128::MAX.checked_shl(128 - prefix_len).unwrap_or(0);
+            u128::from(*addr) & mask == u128::from(peer) & mask
+        }
+        _ => false,
+    });
+    if !on_link {
+        return None;
+    }
+    nets.iter().find_map(|(name, addr, _)| match addr {
+        IpAddr::V6(addr) if name == interface && addr.is_unicast_link_local() => Some(*addr),
+        _ => None,
+    })
 }
 
 fn select_interface_ipv6(addrs: &[(String, IpAddr)], local: Ipv4Addr) -> Option<Ipv6Addr> {
@@ -685,6 +770,62 @@ mod tests {
                 select_interface_ipv6(&addrs, local.parse().unwrap()),
                 expected,
                 "{local}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_select_link_local_for_peer() {
+        let nets: Vec<(String, IpAddr, u32)> = [
+            ("lo", "::1", 128),
+            ("eth0", "10.0.0.1", 24),
+            ("eth0", "2001:db8::1", 64),
+            ("eth0", "fe80::1", 64),
+            ("eth0", "2001:db8:5::1", 64),
+            ("eth1", "2001:db8:1::1", 64),
+            ("eth2", "2001:db8:2::1", 64),
+            ("eth2", "fe80::2", 64),
+            ("eth3", "2001:db8:3::1", 128),
+            ("eth3", "fe80::3", 64),
+            ("eth4", "2001:db8:4::1", 0),
+            ("eth4", "fe80::4", 64),
+        ]
+        .iter()
+        .map(|(name, addr, len)| (name.to_string(), addr.parse().unwrap(), *len))
+        .collect();
+
+        let cases = [
+            ("2001:db8::1", "2001:db8::2", Some("fe80::1")),
+            ("2001:db8::1", "2001:db8:5::9", Some("fe80::1")), // other subnet, same link
+            ("2001:db8:5::1", "2001:db8::2", Some("fe80::1")),
+            ("2001:db8::1", "2001:db8:9::2", None), // not on the link
+            ("2001:db8:1::1", "2001:db8:1::2", None), // no link-local on eth1
+            ("2001:db8:2::1", "2001:db8:2::2", Some("fe80::2")),
+            ("2001:db8:3::1", "2001:db8:3::2", None), // /128 has no neighbors
+            ("2001:db8:4::1", "2001:db8:9::2", Some("fe80::4")), // /0
+            ("::1", "::1", None),
+            ("2001:db8::9", "2001:db8::2", None), // not our address
+            ("fe80::1", "fe80::2", None),         // link-local session
+        ];
+        for (local, peer, expected) in cases {
+            let expected = expected.map(|addr| addr.parse::<Ipv6Addr>().unwrap());
+            assert_eq!(
+                select_link_local_for_peer(&nets, local.parse().unwrap(), peer.parse().unwrap()),
+                expected,
+                "{local} -> {peer}"
+            );
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn test_interface_nets_loopback_linux() {
+        let nets = interface_nets().unwrap();
+        for (addr, prefix_len) in [("127.0.0.1", 8), ("::1", 128)] {
+            let addr: IpAddr = addr.parse().unwrap();
+            assert!(
+                nets.contains(&("lo".to_string(), addr, prefix_len)),
+                "{addr}/{prefix_len} on lo: {nets:?}"
             );
         }
     }

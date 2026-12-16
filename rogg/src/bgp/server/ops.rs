@@ -34,7 +34,8 @@ use crate::bgp::wire::msg_update::NextHopAddr;
 use crate::bgp::wire::multiprotocol::{Afi, AfiSafi, Safi};
 use crate::conf::bgp::{AddPathSend, MaxPrefixAction, MaxPrefixSetting, PeerConfig};
 use crate::net::{
-    get_interface_link_local, interface_ipv4_for_ipv6, interface_ipv6_for_ipv4, IpNetwork,
+    get_interface_link_local, interface_ipv4_for_ipv6, interface_ipv6_for_ipv4,
+    link_local_for_peer, IpNetwork,
 };
 use crate::telemetry::{MetricRecord, Unit};
 use std::collections::{HashMap, HashSet};
@@ -342,11 +343,16 @@ impl BgpServer {
         received_open: OpenMessage,
         negotiated_capabilities: PeerCapabilities,
     ) {
-        let local_link_local = self
+        let interface = self
             .config
             .find_peer(peer_ip)
-            .and_then(|cfg| cfg.interface.as_ref())
-            .and_then(|iface| get_interface_link_local(iface).ok());
+            .and_then(|cfg| cfg.interface.as_deref());
+        let local_link_local = match (interface, local_addr, peer_ip) {
+            (Some(iface), _, _) => get_interface_link_local(iface).ok(),
+            // RFC 2545 Section 3: a peer on our subnet also gets our link-local.
+            (None, IpAddr::V6(local), IpAddr::V6(peer)) => link_local_for_peer(local, peer),
+            _ => None,
+        };
         let (local_ipv4, local_ipv6) = match local_addr {
             IpAddr::V4(local) => (Some(local), interface_ipv6_for_ipv4(local)),
             IpAddr::V6(local) => (interface_ipv4_for_ipv6(local), Some(local)),
