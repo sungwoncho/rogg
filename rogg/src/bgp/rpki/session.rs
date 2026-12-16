@@ -487,9 +487,8 @@ impl CacheSession {
 
         if let Some(expected) = self.session_id {
             if resp.session_id != expected {
-                error!(%addr, expected, got = resp.session_id, "session ID mismatch");
                 return self
-                    .protocol_error(writer, ErrorCode::CorruptData, "session ID mismatch")
+                    .session_id_mismatch(writer, expected, resp.session_id)
                     .await;
             }
         } else {
@@ -611,6 +610,14 @@ impl CacheSession {
         }
         self.syncing = false;
 
+        if let Some(expected) = self.session_id {
+            if eod.session_id != expected {
+                return self
+                    .session_id_mismatch(writer, expected, eod.session_id)
+                    .await;
+            }
+        }
+
         let (refresh, retry, expire) = eod.get_timers();
         self.refresh_interval = self.config.refresh_interval.unwrap_or(refresh);
         self.retry_interval = self.config.retry_interval.unwrap_or(retry);
@@ -717,9 +724,14 @@ impl CacheSession {
         self.serial_number.is_some()
     }
 
-    /// Drop all VRPs from this cache and the session state (RFC 8210 Section 6).
+    /// RFC 8210 Section 6: the expire timer fired.
     fn expire(&mut self) {
         warn!(addr = %self.config.addr, "expire timer fired");
+        self.flush();
+    }
+
+    /// Drop all VRPs from this cache and the session state.
+    fn flush(&mut self) {
         self.local_vrps.clear();
         self.pending_announced.clear();
         self.pending_withdrawn.clear();
@@ -727,6 +739,20 @@ impl CacheSession {
         self.reset_session();
         self.expire_deadline = None;
         let _ = self.manager_tx.send(CacheEvent::Expired(self.config.addr));
+    }
+
+    /// RFC 8210 Section 5.1: a Session ID mismatch ends the session with
+    /// Corrupt Data, and the cache's data is flushed.
+    async fn session_id_mismatch<W: AsyncWriteExt + Unpin>(
+        &mut self,
+        writer: &mut W,
+        expected: u16,
+        got: u16,
+    ) -> Option<SessionResult> {
+        error!(addr = %self.config.addr, expected, got, "session ID mismatch");
+        self.flush();
+        self.protocol_error(writer, ErrorCode::CorruptData, "session ID mismatch")
+            .await
     }
 
     /// Clear session state for reconnection with a fresh Reset Query.
