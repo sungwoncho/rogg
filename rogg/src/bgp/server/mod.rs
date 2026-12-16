@@ -377,11 +377,12 @@ pub struct PeerInfo {
     pub last_session: Option<LastSession>,
 }
 
-/// Peer ASN and local address of a peer's last established session.
+/// Peer ASN and our addresses of a peer's last established session.
 #[derive(Clone, Copy)]
 pub struct LastSession {
     pub asn: u32,
-    pub local_addr: Option<IpAddr>,
+    /// Our IPv4, IPv6 and link-local next hops on the session.
+    pub local_addrs: [Option<IpAddr>; 3],
 }
 
 /// Keyed timer map. Each key has at most one running timer that sends a
