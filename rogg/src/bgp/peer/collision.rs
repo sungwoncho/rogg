@@ -19,7 +19,7 @@
 //! | Our state                                                    | New connection                                     |
 //! |--------------------------------------------------------------|----------------------------------------------------|
 //! | Idle                                                         | start the session on it                            |
-//! | Idle, auto-restart off or manually stopped                   | close it                                           |
+//! | Idle, auto-restart off or manually stopped                   | close it with Cease/Connection Rejected            |
 //! | Connect or Active, no connection yet                         | run the session on it                              |
 //! | Connect, Active, OpenSent or OpenConfirm, using our own dial | wait: both sides dialed, the peer's OPEN picks one |
 //! | A connection already waiting, or `conn` accepted             | close it                                           |
@@ -87,8 +87,10 @@ impl Peer {
                 let auto_restart = self.get_idle_hold_time().is_some() && !self.manually_stopped;
                 if !auto_restart {
                     // RFC 4271 8.2.2: refuse inbound while held down
-                    // (admin down, manual stop, auto-start disabled)
+                    // (admin down, manual stop, auto-start disabled).
+                    // RFC 4486 Section 4: Connection Rejected.
                     debug!(peer_ip = %self.addr, "connection refused in Idle state");
+                    Self::reject_connection(tcp_tx, tcp_rx, CeaseSubcode::ConnectionRejected);
                     return false;
                 }
                 // Deviation from RFC 4271 8.2.2 (refuse all inbound in
@@ -135,7 +137,11 @@ impl Peer {
                     // RFC 4271 Section 6.8: a collision with an Established
                     // session closes the new connection.
                     info!(peer_ip = %self.addr, "rejecting connection: session established without GR");
-                    Self::reject_connection(tcp_tx, tcp_rx);
+                    Self::reject_connection(
+                        tcp_tx,
+                        tcp_rx,
+                        CeaseSubcode::ConnectionCollisionResolution,
+                    );
                 }
                 false
             }
@@ -396,15 +402,15 @@ impl Peer {
         }
     }
 
-    /// Reject an accepted connection: send Cease/Connection Collision
-    /// Resolution and close. Runs in a background task to avoid blocking the
-    /// peer loop on the write.
-    pub(super) fn reject_connection(mut tcp_tx: OwnedWriteHalf, tcp_rx: OwnedReadHalf) {
+    /// Reject an accepted connection: send a Cease with `subcode` and close.
+    /// Runs in a background task to avoid blocking the peer loop on the write.
+    pub(super) fn reject_connection(
+        mut tcp_tx: OwnedWriteHalf,
+        tcp_rx: OwnedReadHalf,
+        subcode: CeaseSubcode,
+    ) {
         tokio::spawn(async move {
-            let notif = NotificationMessage::new(
-                BgpError::Cease(CeaseSubcode::ConnectionCollisionResolution),
-                vec![],
-            );
+            let notif = NotificationMessage::new(BgpError::Cease(subcode), vec![]);
             let _ = tcp_tx.write_all(&notif.serialize()).await;
             drop(tcp_rx);
         });
