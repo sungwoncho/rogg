@@ -169,6 +169,6 @@ peer customer1 {
 }
 ```
 
-Each family takes one `import` and one `export` policy. Setting it again through `ggsh configure` replaces the previous binding.
+Each family takes one `import` and one `export` policy. Setting it again through `ggsh configure` replaces the previous binding. A policy must be defined before a peer can name it: rogg refuses to start, and `commit` fails, if a peer names a policy that doesn't exist.
 
 The Tunnel Encapsulation attribute is removed before the import policy runs and after the export policy runs, unless the peer has `tunnel-encap-accept` or `tunnel-encap-send` (see [Tunnel Encapsulation](tunnel-encapsulation.md#filtering)). An export policy can't send tunnels to a peer without `tunnel-encap-send true`.
