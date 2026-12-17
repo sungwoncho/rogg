@@ -392,10 +392,9 @@ impl Statement {
         self.conditions.is_empty() || self.conditions.iter().all(|c| c.matches(route_key, path))
     }
 
-    /// Apply all actions if conditions match.
-    /// Returns None if the statement doesn't decide: conditions didn't match, or it
-    /// matched but has no accept/reject, so the route goes on to the next statement
-    /// (with any set actions already applied). Returns Some(accept) otherwise.
+    /// Apply all actions if conditions match. Returns Some(accept), or None if
+    /// the statement doesn't match or has no accept/reject and the next one
+    /// decides.
     pub(super) fn apply(&self, route_key: &RouteKey, path: &mut Path) -> Option<bool> {
         if !self.matches(route_key, path) {
             return None;
@@ -1181,7 +1180,7 @@ fn parse_community_value(s: &str) -> Result<u32, String> {
 mod tests {
     use super::*;
     use crate::bgp::policy::test_helpers::{create_path, test_prefix};
-    use crate::bgp::policy::Policy;
+    use crate::bgp::policy::{Policy, PolicyResult};
     use crate::bgp::table::RouteSource;
     use crate::bgp::wire::bgpls_nlri::{
         LsDescriptors, LsNlri, LsNlriBody, LsNlriType, NodeDescriptor,
@@ -1331,7 +1330,7 @@ mod tests {
             Policy::new("set".to_string()).with(Statement::new().then(Action::SetLocalPref(200)));
         assert_eq!(
             set_only.evaluate(&test_prefix_key(), &mut path),
-            crate::policy::PolicyResult::Continue
+            PolicyResult::Continue
         );
     }
 
