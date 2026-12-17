@@ -128,8 +128,9 @@ originate 10.10.0.0/16 nexthop 192.0.2.1 tunnel-encap edge-tunnels
 ```
 
 `set tunnel-encap` replaces the route's tunnels. A tunnel with only an
-endpoint of `next-hop` is sent as the Encapsulation extended community, as
-RFC 9012 Section 4.1 requires. See [Policy](policy.md) for the match and set
+endpoint, either `next-hop` or the address sent as the route's next hop, is
+sent as the Encapsulation extended community, as RFC 9012 Section 4.1
+requires. See [Policy](policy.md) for the match and set
 clauses.
 
 `endpoint next-hop` follows the next hop as it is sent: with

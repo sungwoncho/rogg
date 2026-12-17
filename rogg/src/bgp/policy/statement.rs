@@ -527,6 +527,7 @@ impl Action {
                 if has_tunnel(path, None) {
                     let attrs = path.attrs_mut();
                     attrs.tunnel_encap = None;
+                    attrs.tunnels_attached = false;
                     attrs
                         .extended_communities
                         .retain(|ec| !is_encapsulation(*ec));
@@ -548,6 +549,7 @@ impl Action {
                             (!tunnels.is_empty()).then(|| Arc::new(TunnelEncap { tunnels }));
                     }
                     if attrs.tunnel_encap.is_none() {
+                        attrs.tunnels_attached = false;
                         set_partial(&mut attrs.partial_attrs, false);
                     }
                     attrs

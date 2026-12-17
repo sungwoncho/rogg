@@ -15,6 +15,7 @@
 //! Tunnel Encapsulation attribute (RFC 9012), IP-in-IP tunnels.
 
 use super::byte_reader::{ByteReader, Truncated};
+use super::msg_update_types::NextHopAddr;
 use crate::net::is_martian;
 use std::fmt;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
@@ -214,6 +215,22 @@ impl Tunnel {
 
     pub fn sub_tlvs(&self) -> &[SubTlv] {
         &self.sub_tlvs
+    }
+
+    /// Whether this is an IP-in-IP tunnel to `next_hop` with no other sub-TLV
+    /// (RFC 9012 Section 4.1).
+    pub(crate) fn is_barebones(&self, next_hop: &NextHopAddr) -> bool {
+        match self.sub_tlvs.as_slice() {
+            [SubTlv {
+                value: SubTlvValue::EgressEndpoint(endpoint),
+                ..
+            }] => match endpoint {
+                TunnelEndpoint::NextHop => true,
+                TunnelEndpoint::Addr(addr) => NextHopAddr::from(*addr) == next_hop.global_addr(),
+                TunnelEndpoint::Other { .. } => false,
+            },
+            _ => false,
+        }
     }
 
     /// What counts in an IP-in-IP tunnel (RFC 9012 Section 13); None for
