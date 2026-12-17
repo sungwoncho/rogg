@@ -151,7 +151,7 @@ async fn apply_config(server: &mut BgpServer, validated: ValidatedConfig, body: 
     server.config_body = body;
     let old_config = server.config.clone();
     server.policy_ctx = policy_ctx;
-    let changed_policy_peers = server.reconfigure_peers(&config).await;
+    let refresh_peer_ips = server.reconfigure_peers(&config).await;
     server
         .reconfigure_originate_routes(&old_config, &config)
         .await;
@@ -177,7 +177,7 @@ async fn apply_config(server: &mut BgpServer, validated: ValidatedConfig, body: 
     let peers = if policies_changed {
         server.peers.keys().copied().collect()
     } else {
-        changed_policy_peers
+        refresh_peer_ips
     };
     if !peers.is_empty() {
         refresh_peers(server, &peers).await;

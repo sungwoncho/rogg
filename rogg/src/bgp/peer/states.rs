@@ -457,6 +457,7 @@ pub(super) mod tests {
             peer_rx,
             server_tx,
             local_config,
+            tunnel_encap_accept: Arc::default(),
             connect_retry_secs: 120,
             consecutive_down_count: 0,
             capabilities_suppressed: false,

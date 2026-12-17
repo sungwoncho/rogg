@@ -65,6 +65,7 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::os::unix::io::AsRawFd;
 use std::path::PathBuf;
 use std::str::FromStr;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
 use tokio::io::AsyncWriteExt;
@@ -359,6 +360,8 @@ pub struct PeerInfo {
     pub export_policies: AfiSafiPolicies,
     /// Channel to this peer's task.
     pub peer_tx: mpsc::UnboundedSender<PeerOp>,
+    /// tunnel-encap-accept, read by the peer's task for each UPDATE.
+    pub tunnel_encap_accept: Arc<AtomicBool>,
     /// Session state reported by the peer task.
     pub conn: ConnectionState,
     /// RFC 9494: Running LLGR stale timers per AFI/SAFI
@@ -459,6 +462,7 @@ impl PeerInfo {
             import_policies: HashMap::new(),
             export_policies: HashMap::new(),
             peer_tx,
+            tunnel_encap_accept: Arc::default(),
             conn: ConnectionState::default(),
             llgr_timers: ServerOpTimers::new(),
             rr_stale_timers: ServerOpTimers::new(),
@@ -854,9 +858,9 @@ impl BgpServer {
             let admin_down = peer_cfg.admin_down;
             let allow_auto_start = peer_cfg.allow_automatic_start();
 
-            let peer_tx = self.spawn_peer(peer_addr, peer_cfg);
-            self.peers
-                .insert(peer_ip, PeerInfo::new(admin_down, peer_tx.clone()));
+            let peer = self.spawn_peer(peer_addr, peer_cfg);
+            let peer_tx = peer.peer_tx.clone();
+            self.peers.insert(peer_ip, peer);
 
             // RFC 4271: AutomaticStart for configured peers (if allowed and not admin-down)
             if allow_auto_start && !admin_down {
@@ -871,9 +875,8 @@ impl BgpServer {
     }
 
     /// Diff `self.config.peers` vs `new.peers` and apply: spawn added, drop
-    /// removed, restart changed. Admin-down, graceful shutdown and policy
-    /// changes keep the session. Returns the peers whose graceful shutdown
-    /// or policies changed.
+    /// removed, restart changed. Changes that don't need a session reset keep
+    /// the session. Returns the peers whose import and export must run again.
     pub(crate) async fn reconfigure_peers(&mut self, new: &BgpConfig) -> Vec<IpAddr> {
         let old_ips: Vec<IpAddr> = self
             .config
@@ -889,7 +892,7 @@ impl BgpServer {
             }
         }
 
-        let mut changed_policy_peers = Vec::new();
+        let mut refresh_peers = Vec::new();
         for new_cfg in &new.peers {
             let Some(ip) = new_cfg.ip() else {
                 continue;
@@ -901,7 +904,10 @@ impl BgpServer {
             if old_cfg == *new_cfg {
                 continue;
             }
-            if old_cfg.needs_session_reset(new_cfg) {
+            let refresh_routes = old_cfg.needs_route_refresh(new_cfg);
+            if old_cfg.needs_session_reset(new_cfg)
+                || (refresh_routes && self.lacks_route_refresh(ip))
+            {
                 info!(%ip, "peer config changed -- restarting session");
                 self.shutdown_and_remove_peer(ip).await;
                 self.spawn_and_start_peer(ip, new_cfg.clone());
@@ -914,13 +920,39 @@ impl BgpServer {
                     self.admin_start_peer(ip, new_cfg.passive_mode);
                 }
             }
-            if old_cfg.graceful_shutdown != new_cfg.graceful_shutdown
-                || old_cfg.afi_safis != new_cfg.afi_safis
-            {
-                changed_policy_peers.push(ip);
+            if refresh_routes {
+                self.refresh_received_routes(ip, new_cfg.tunnel_encap_accept);
+            }
+            if old_cfg.routing_differs(new_cfg) {
+                refresh_peers.push(ip);
             }
         }
-        changed_policy_peers
+        refresh_peers
+    }
+
+    /// True if the peer is Established and can't resend its routes (RFC 2918).
+    fn lacks_route_refresh(&self, peer_ip: IpAddr) -> bool {
+        self.peers
+            .get(&peer_ip)
+            .and_then(|peer| peer.established_conn())
+            .and_then(|conn| conn.capabilities.as_ref())
+            .is_some_and(|caps| !caps.route_refresh)
+    }
+
+    /// Set the peer's tunnel-encap-accept, then ask it for its routes again.
+    /// A peer that is down sends them in its next session.
+    fn refresh_received_routes(&mut self, peer_ip: IpAddr, tunnel_encap_accept: bool) {
+        let Some(peer) = self.peers.get(&peer_ip) else {
+            return;
+        };
+        peer.tunnel_encap_accept
+            .store(tunnel_encap_accept, Ordering::Relaxed);
+        let families = peer
+            .established_conn()
+            .and_then(|conn| conn.capabilities.as_ref())
+            .map(PeerCapabilities::afi_safis)
+            .unwrap_or_default();
+        self.handle_reset_soft_in(peer_ip, &families, None);
     }
 
     /// Stop a peer's session and keep it stopped. Returns false if unknown.
@@ -1199,12 +1231,10 @@ impl BgpServer {
     }
 
     /// Spawn a new Peer task in Idle state
-    pub(crate) fn spawn_peer(
-        &self,
-        addr: SocketAddr,
-        config: PeerConfig,
-    ) -> mpsc::UnboundedSender<PeerOp> {
+    pub(crate) fn spawn_peer(&self, addr: SocketAddr, config: PeerConfig) -> PeerInfo {
         let (peer_tx, peer_rx) = mpsc::unbounded_channel();
+        let mut peer_info = PeerInfo::new(config.admin_down, peer_tx);
+        peer_info.tunnel_encap_accept = Arc::new(AtomicBool::new(config.tunnel_encap_accept));
 
         let llgr = get_peer_llgr(&self.config.llgr, &config.llgr);
         let local_config = LocalConfig {
@@ -1221,6 +1251,7 @@ impl BgpServer {
             self.op_tx.clone(),
             local_config,
             config,
+            Arc::clone(&peer_info.tunnel_encap_accept),
             self.config.connect_retry_secs,
         );
 
@@ -1228,7 +1259,7 @@ impl BgpServer {
             peer.run().await;
         });
 
-        peer_tx
+        peer_info
     }
 
     /// Spawn a peer task and start it. Honors `config.admin_down`: the task is
@@ -1236,10 +1267,9 @@ impl BgpServer {
     pub(crate) fn spawn_and_start_peer(&mut self, peer_ip: IpAddr, config: PeerConfig) {
         let peer_addr = SocketAddr::new(peer_ip, config.port);
 
-        let peer_tx = self.spawn_peer(peer_addr, config.clone());
-
-        self.peers
-            .insert(peer_ip, PeerInfo::new(config.admin_down, peer_tx.clone()));
+        let peer = self.spawn_peer(peer_addr, config.clone());
+        let peer_tx = peer.peer_tx.clone();
+        self.peers.insert(peer_ip, peer);
 
         #[cfg(any(target_os = "linux", target_os = "freebsd"))]
         if let (Some(fd), Some(key)) = (self.listener_fd, config.read_md5_key()) {

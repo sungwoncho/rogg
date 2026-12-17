@@ -38,7 +38,7 @@ impl Peer {
         }
 
         // RFC 9012 Section 11
-        if !self.config.tunnel_encap_accept {
+        if !self.accepts_tunnel_encap() {
             update_msg.strip_encapsulation_communities();
         }
 

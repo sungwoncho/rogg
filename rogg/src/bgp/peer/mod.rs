@@ -33,6 +33,7 @@ use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::io::Error;
 use std::net::IpAddr;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use std::time::{Duration, Instant};
@@ -539,6 +540,8 @@ pub struct Peer {
     server_tx: mpsc::UnboundedSender<ServerOp>,
     /// Local router configuration
     local_config: LocalConfig,
+    /// Current tunnel-encap-accept, which the server can change mid-session.
+    tunnel_encap_accept: Arc<AtomicBool>,
     /// ConnectRetryTime from global config (RFC 4271 8.1.2)
     connect_retry_secs: u64,
     /// Consecutive disconnect count for DampPeerOscillations backoff (RFC 4271 8.1.1)
@@ -591,6 +594,7 @@ impl Peer {
         server_tx: mpsc::UnboundedSender<ServerOp>,
         local_config: LocalConfig,
         config: PeerConfig,
+        tunnel_encap_accept: Arc<AtomicBool>,
         connect_retry_secs: u64,
     ) -> Self {
         Peer {
@@ -612,6 +616,7 @@ impl Peer {
             peer_rx,
             server_tx,
             local_config,
+            tunnel_encap_accept,
             connect_retry_secs,
             consecutive_down_count: 0,
             capabilities_suppressed: false,
@@ -648,11 +653,16 @@ impl Peer {
         let _ = self.server_tx.send(ServerOp::Metric(record));
     }
 
+    /// Whether the peer's tunnels are kept (RFC 9012 Section 11).
+    fn accepts_tunnel_encap(&self) -> bool {
+        self.tunnel_encap_accept.load(Ordering::Relaxed)
+    }
+
     /// Attribute types skipped unparsed in UPDATEs from this peer.
     /// RFC 9012 Section 11: a filtered Tunnel Encapsulation attribute is
     /// neither processed nor distributed.
     fn skip_attrs(&self) -> &'static [u8] {
-        if self.config.tunnel_encap_accept {
+        if self.accepts_tunnel_encap() {
             &[]
         } else {
             &[attr_type_code::TUNNEL_ENCAPSULATION]
@@ -1173,6 +1183,7 @@ pub mod test_helpers {
             peer_rx,
             server_tx,
             local_config,
+            tunnel_encap_accept: Arc::default(),
             connect_retry_secs: 120,
             consecutive_down_count: 0,
             capabilities_suppressed: false,

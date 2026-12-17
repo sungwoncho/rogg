@@ -574,13 +574,19 @@ fn default_port() -> u16 {
 
 impl PeerConfig {
     /// Whether changing to `new` needs a session reset. The name, admin-down,
-    /// graceful shutdown and per-family policies apply to a running session.
+    /// per-family policies and settings that only change how routes are
+    /// imported or exported apply to a running session.
     pub fn needs_session_reset(&self, new: &PeerConfig) -> bool {
         let strip = |peer: &PeerConfig| {
             let mut peer = peer.clone();
             peer.name.clear();
             peer.admin_down = false;
             peer.graceful_shutdown = false;
+            peer.next_hop_self = false;
+            peer.send_rpki_community = false;
+            peer.tunnel_encap_send = false;
+            peer.tunnel_encap_accept = false;
+            peer.enforce_first_as = false;
             // No families means IPv4 unicast (RFC 4760).
             if peer.afi_safis.is_empty() {
                 peer.afi_safis
@@ -593,6 +599,24 @@ impl PeerConfig {
             peer
         };
         strip(self) != strip(new)
+    }
+
+    /// Whether changing to `new`, without a session reset, changes the result
+    /// of import on Adj-RIB-In or of export.
+    pub(crate) fn routing_differs(&self, new: &PeerConfig) -> bool {
+        self.graceful_shutdown != new.graceful_shutdown
+            || self.next_hop_self != new.next_hop_self
+            || self.send_rpki_community != new.send_rpki_community
+            || self.tunnel_encap_send != new.tunnel_encap_send
+            || self.enforce_first_as != new.enforce_first_as
+            || self.afi_safis != new.afi_safis
+    }
+
+    /// Whether changing to `new` needs the peer to send its routes again.
+    /// Adj-RIB-In doesn't hold what these settings filtered out.
+    pub(crate) fn needs_route_refresh(&self, new: &PeerConfig) -> bool {
+        self.tunnel_encap_accept != new.tunnel_encap_accept
+            || self.enforce_first_as != new.enforce_first_as
     }
 
     /// A peer at `address` in `asn`, named after its address, with defaults
@@ -2839,6 +2863,36 @@ mod tests {
                 desc: "graceful shutdown",
                 change: |peer| peer.graceful_shutdown = true,
                 reset: false,
+            },
+            TestCase {
+                desc: "next-hop-self",
+                change: |peer| peer.next_hop_self = true,
+                reset: false,
+            },
+            TestCase {
+                desc: "send-rpki-community",
+                change: |peer| peer.send_rpki_community = true,
+                reset: false,
+            },
+            TestCase {
+                desc: "tunnel-encap-send",
+                change: |peer| peer.tunnel_encap_send = true,
+                reset: false,
+            },
+            TestCase {
+                desc: "tunnel-encap-accept",
+                change: |peer| peer.tunnel_encap_accept = true,
+                reset: false,
+            },
+            TestCase {
+                desc: "enforce-first-as",
+                change: |peer| peer.enforce_first_as = false,
+                reset: false,
+            },
+            TestCase {
+                desc: "rr-client",
+                change: |peer| peer.rr_client = true,
+                reset: true,
             },
             TestCase {
                 desc: "policy on implicit ipv4 unicast",

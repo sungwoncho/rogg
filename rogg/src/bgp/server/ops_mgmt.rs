@@ -628,7 +628,7 @@ impl BgpServer {
         let _ = response.send(Ok(()));
     }
 
-    fn handle_reset_soft_in(
+    pub(super) fn handle_reset_soft_in(
         &mut self,
         peer_ip: IpAddr,
         afi_safis: &[AfiSafi],
