@@ -19,11 +19,10 @@ use crate::bgp::metrics;
 use crate::bgp::server::ops::ServerOp;
 use crate::bgp::server::AdminState;
 use crate::bgp::types::PeerDownReason;
-use crate::bgp::wire::msg::{BgpMessage, Message};
+use crate::bgp::wire::msg::BgpMessage;
 use crate::bgp::wire::msg_notification::{BgpError, CeaseSubcode, NotificationMessage};
 use crate::telemetry::Unit;
 use std::time::Duration;
-use tokio::io::AsyncWriteExt;
 
 impl Peer {
     /// Handle OpenSent and OpenConfirm states

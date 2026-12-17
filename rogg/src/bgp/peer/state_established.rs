@@ -23,7 +23,6 @@ use crate::bgp::wire::msg_route_refresh::{RouteRefreshMessage, RouteRefreshSubty
 use crate::bgp::wire::multiprotocol::AfiSafi;
 use crate::telemetry::Unit;
 use std::time::{Duration, Instant};
-use tokio::io::AsyncWriteExt;
 
 impl Peer {
     /// Handle Established state transitions.
@@ -397,6 +396,7 @@ mod tests {
     use std::future;
     use std::net::Ipv4Addr;
     use std::sync::Arc;
+    use tokio::io::AsyncWriteExt;
     use tokio::net::{TcpListener, TcpStream};
     use tokio::sync::{mpsc, Semaphore};
     use tokio::time::timeout;
