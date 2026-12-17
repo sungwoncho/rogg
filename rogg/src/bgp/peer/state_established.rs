@@ -18,12 +18,11 @@ use crate::bgp::log::{debug, error, info, warn};
 use crate::bgp::metrics;
 use crate::bgp::types::PeerDownReason;
 use crate::bgp::wire::msg::Message;
-use crate::bgp::wire::msg_notification::{BgpError, CeaseSubcode, NotificationMessage};
+use crate::bgp::wire::msg_notification::{BgpError, NotificationMessage};
 use crate::bgp::wire::msg_route_refresh::{RouteRefreshMessage, RouteRefreshSubtype};
 use crate::bgp::wire::multiprotocol::AfiSafi;
 use crate::telemetry::Unit;
 use std::time::{Duration, Instant};
-use tokio::io::AsyncWriteExt;
 
 impl Peer {
     /// Handle Established state transitions.
@@ -276,38 +275,8 @@ impl Peer {
                             }
                         }
                         PeerOp::HardReset => {
-                            info!(peer_ip = %peer_ip, "hard reset requested");
-
-                            // Send CEASE/ADMINISTRATIVE_RESET notification
-                            let notif = NotificationMessage::new(
-                                BgpError::Cease(CeaseSubcode::AdministrativeReset),
-                                Vec::new()
-                            );
-
-                            if let Some(conn) = &mut self.conn {
-                                if let Err(e) = conn.tx.write_all(&notif.serialize()).await {
-                                    error!(peer_ip = %peer_ip, error = %e,
-                                          "failed to send hard reset notification");
-                                } else {
-                                    self.statistics.notification_sent += 1;
-                                    self.metric(
-                                        metrics::NOTIFICATION_SENT_COUNT,
-                                        1,
-                                        Unit::Count,
-                                        &[
-                                            ("Peer", &peer_ip),
-                                            ("Code", &notif.error().error_code()),
-                                        ],
-                                        &[&["Peer"], &["Code"], &["Peer", "Code"]],
-                                        &[("Subcode", &notif.error().error_subcode())],
-                                    );
-                                }
-                            }
-
-                            // Close connection and transition to Idle (FSM handles this)
-                            self.try_process_event(&FsmEvent::NotifMsgVerErr(notif)).await;
-
-                            // Do NOT return true - keep task alive for reconnection
+                            self.handle_hard_reset().await;
+                            // Keep the task alive so the session reconnects
                             return false;
                         }
                         PeerOp::Shutdown(subcode) => {
@@ -427,6 +396,7 @@ mod tests {
     use std::future;
     use std::net::Ipv4Addr;
     use std::sync::Arc;
+    use tokio::io::AsyncWriteExt;
     use tokio::net::{TcpListener, TcpStream};
     use tokio::sync::{mpsc, Semaphore};
     use tokio::time::timeout;
