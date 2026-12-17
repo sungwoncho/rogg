@@ -21,6 +21,7 @@ use crate::bgp::wire::msg::Message;
 use crate::bgp::wire::msg_notification::{BgpError, CeaseSubcode, NotificationMessage};
 use crate::bgp::wire::msg_route_refresh::{RouteRefreshMessage, RouteRefreshSubtype};
 use crate::bgp::wire::multiprotocol::AfiSafi;
+use crate::bgp::wire::utils::ParserError;
 use crate::telemetry::Unit;
 use std::time::{Duration, Instant};
 
@@ -107,6 +108,9 @@ impl Peer {
         }
         if let Err(e) = self.flush_send_queue() {
             error!(peer_ip = %self.addr, error = %e, "failed to send queued messages");
+            if self.on_conn_lost().await {
+                return false;
+            }
             self.disconnect(
                 true,
                 PeerDownReason::LocalNoNotification(FsmEvent::BgpUpdateReceived),
@@ -189,6 +193,12 @@ impl Peer {
                                     return false;
                                 }
                             }
+                        }
+                        Some(Err(ParserError::IoError(_))) | None
+                            if self.conn_pending.is_some() =>
+                        {
+                            self.on_conn_lost().await;
+                            return false;
                         }
                         Some(Err(e)) => {
                             // Header validation error from read task
@@ -354,6 +364,9 @@ impl Peer {
                     // Hold timer check
                     if self.fsm.timers.hold_timer_expired() {
                         error!(peer_ip = %peer_ip, "hold timer expired");
+                        if self.on_conn_lost().await {
+                            return false;
+                        }
                         self.try_process_event(&FsmEvent::HoldTimerExpires).await;
                         return false;
                     }
@@ -362,6 +375,9 @@ impl Peer {
                     if self.fsm.timers.keepalive_timer_expired() {
                         if let Err(e) = self.process_event(&FsmEvent::KeepaliveTimerExpires).await {
                             error!(peer_ip = %peer_ip, error = %e, "failed to send keepalive");
+                            if self.on_conn_lost().await {
+                                return false;
+                            }
                             self.disconnect(true, PeerDownReason::LocalNoNotification(FsmEvent::KeepaliveTimerExpires));
                             return false;
                         }
