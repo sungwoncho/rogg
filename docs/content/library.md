@@ -27,7 +27,7 @@ bgp.add_route(prefix, PathAttrs::local(NextHopAddr::from(next_hop))).await?;
 bgp.shutdown().await?;
 ```
 
-`Server::start` runs on the current tokio runtime and returns once the BGP listener is bound. `Config` holds the same settings as `service bgp { ... }` in [`rogg.conf`](configuration.md); `with_listen_addr` and `with_hold_time` set the common ones.
+`Server::start` uses the current tokio runtime, plus a thread of its own for route processing, and returns once the BGP listener is bound. `Config` holds the same settings as `service bgp { ... }` in [`rogg.conf`](configuration.md); `with_listen_addr` and `with_hold_time` set the common ones.
 
 `PeerConfig::new` names the peer after its address. Set `name` to give it another name, and `interface` for a link-local peer.
 

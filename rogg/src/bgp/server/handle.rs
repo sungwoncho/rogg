@@ -98,8 +98,9 @@ pub struct Server {
 }
 
 impl Server {
-    /// Start a BGP server from `config` on the current tokio runtime. Nothing
-    /// is read from or written to disk. Returns once the listener is bound.
+    /// Start a BGP server from `config` on the current tokio runtime and a
+    /// thread of its own. Nothing is read from or written to disk. Returns once
+    /// the listener is bound.
     pub async fn start(config: BgpConfig) -> Result<Server, Error> {
         BgpServer::from_config(config)?.start().await
     }

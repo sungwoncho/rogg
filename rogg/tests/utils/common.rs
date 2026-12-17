@@ -57,7 +57,7 @@ use rogg::conf::fs::{bind_socket, prev_path_for};
 use rogg::conf::testutil::TempDir;
 #[cfg(any(target_os = "linux", target_os = "freebsd"))]
 use rogg::net::apply_gtsm;
-use rogg::telemetry::CaptureSink;
+use rogg::telemetry::{CaptureSink, Telemetry};
 use std::fs;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 #[cfg(any(target_os = "linux", target_os = "freebsd"))]
@@ -115,6 +115,8 @@ pub struct TestServer {
     pub config: BgpConfig,
     /// Captures every metric this server emits.
     pub metrics: CaptureSink,
+    /// The server's telemetry, to swap `metrics` for another sink.
+    pub telemetry: Telemetry,
     runtime: Option<tokio::runtime::Runtime>,
     /// Tempdir backing `rogg.conf`. Held so it isn't deleted mid-test.
     config_dir: TempDir,
@@ -553,16 +555,26 @@ pub fn test_config(asn: u32, ip_last_octet: u8) -> BgpConfig {
 
 /// Starts a single BGP server with gRPC interface for testing
 pub async fn start_test_server(config: BgpConfig) -> TestServer {
-    start_test_server_with(config, true).await
+    start_test_server_with(config, true, 2).await
 }
 
 /// Like `start_test_server`, but the server is built from the config value
 /// with no rogg.conf: changes stay in memory.
 pub async fn start_test_server_in_memory(config: BgpConfig) -> TestServer {
-    start_test_server_with(config, false).await
+    start_test_server_with(config, false, 2).await
 }
 
-async fn start_test_server_with(mut config: BgpConfig, with_file: bool) -> TestServer {
+/// Like `start_test_server`, with one runtime worker thread, as on a machine
+/// with one CPU.
+pub async fn start_single_worker_test_server(config: BgpConfig) -> TestServer {
+    start_test_server_with(config, true, 1).await
+}
+
+async fn start_test_server_with(
+    mut config: BgpConfig,
+    with_file: bool,
+    worker_threads: usize,
+) -> TestServer {
     init_test_logging();
 
     // Use fast connect retry for tests (default 30s is too slow).
@@ -616,9 +628,10 @@ async fn start_test_server_with(mut config: BgpConfig, with_file: bool) -> TestS
     // up several servers -- the default (one worker per core, per runtime)
     // would land us with hundreds of threads fighting for the same CPUs.
     let metrics = CaptureSink::new();
-    server.telemetry.set_sink(Some(Arc::new(metrics.clone())));
+    let telemetry = server.telemetry.clone();
+    telemetry.set_sink(Some(Arc::new(metrics.clone())));
     let runtime = tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(2)
+        .worker_threads(worker_threads)
         .enable_all()
         .build()
         .unwrap();
@@ -677,6 +690,7 @@ async fn start_test_server_with(mut config: BgpConfig, with_file: bool) -> TestS
         addr: bind_ip,
         config: loaded_config,
         metrics,
+        telemetry,
         runtime: Some(runtime),
         config_dir,
     }

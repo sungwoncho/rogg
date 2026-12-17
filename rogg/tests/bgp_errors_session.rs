@@ -18,8 +18,26 @@ mod utils;
 pub use utils::*;
 
 use rogg::bgp::grpc::proto::BgpState;
+use rogg::bgp::wire::msg::BgpMessage;
 use rogg::bgp::wire::msg_notification::BgpError;
+use rogg::telemetry::{MetricRecord, Sink};
 use std::net::Ipv4Addr;
+use std::sync::Arc;
+use std::thread;
+use tokio::time::{interval, timeout};
+
+/// Keeps the server busy for `busy` when a session goes down.
+struct BusyOnSessionDown {
+    busy: Duration,
+}
+
+impl Sink for BusyOnSessionDown {
+    fn emit(&self, record: &MetricRecord) {
+        if record.name == "SessionDownCount" {
+            thread::sleep(self.busy);
+        }
+    }
+}
 
 #[tokio::test]
 async fn test_hold_timer_expiry() {
@@ -85,6 +103,49 @@ async fn test_hold_timer_expiry() {
         "Timeout waiting for peer to leave Established after hold timer expiry",
     )
     .await;
+}
+
+/// Other sessions keep sending KEEPALIVEs and reading while the server works on
+/// one peer's routes for longer than their hold time.
+#[tokio::test]
+async fn test_sessions_survive_busy_server() {
+    let hold_time = 3;
+    let mut config = bgp_config(65001, "127.0.0.1:0", Ipv4Addr::new(1, 1, 1, 1), hold_time);
+    add_passive_peer(&mut config, "127.0.0.2");
+    add_passive_peer(&mut config, "127.0.0.3");
+    let server = start_single_worker_test_server(config).await;
+    let busy = Duration::from_secs(5);
+    server
+        .telemetry
+        .set_sink(Some(Arc::new(BusyOnSessionDown { busy })));
+
+    let mut peers = Vec::new();
+    for (addr, asn) in [("127.0.0.2", 65002), ("127.0.0.3", 65003)] {
+        let mut peer = FakePeer::connect(Some(addr), &server).await;
+        peer.handshake_open(asn, Ipv4Addr::new(2, 2, 2, 2), hold_time)
+            .await;
+        peer.handshake_keepalive().await;
+        // End-of-RIB: the server knows the session is up.
+        let message = peer.read_message().await;
+        assert!(matches!(message, BgpMessage::Update(update) if update.is_eor()));
+        peers.push(peer);
+    }
+
+    // The server is busy from here on.
+    drop(peers.remove(0));
+    let mut healthy = peers.remove(0);
+
+    let mut keepalives = interval(Duration::from_secs(1));
+    for _ in 0..busy.as_secs() + 2 {
+        keepalives.tick().await;
+        healthy.send_keepalive().await;
+        timeout(
+            Duration::from_secs(hold_time.into()),
+            healthy.read_keepalive(),
+        )
+        .await
+        .expect("no KEEPALIVE within the hold time while the server is busy");
+    }
 }
 
 /// RFC 4271 Section 4.2: a negotiated hold time of 0 means no hold timer.
