@@ -365,9 +365,9 @@ impl Peer {
                 _ = route_update_permits.acquire(), if no_route_update_permit => {}
 
                 _ = timer_interval.tick() => {
-                    // Messages left unread while the server is behind count
-                    // as received for the hold timer.
-                    if no_route_update_permit && self.conn.as_ref().is_some_and(|c| !c.msg_rx.is_empty()) {
+                    // Messages we haven't handled yet count as received for
+                    // the hold timer.
+                    if self.conn.as_ref().is_some_and(|c| !c.msg_rx.is_empty()) {
                         self.fsm.timers.reset_hold_timer();
                     }
                     // Hold timer check
@@ -416,6 +416,7 @@ mod tests {
     use crate::bgp::peer::BgpOpenParams;
     use crate::bgp::peer::{PeerCapabilities, PendingRoute, TcpConnection};
     use crate::bgp::server::ops::ServerOp;
+    use crate::bgp::wire::msg_keepalive::KeepaliveMessage;
     use crate::bgp::wire::msg_notification::{
         CeaseSubcode, MessageHeaderError, OpenMessageError, UpdateMessageError,
     };
@@ -429,7 +430,7 @@ mod tests {
     use std::sync::Arc;
     use tokio::net::{TcpListener, TcpStream};
     use tokio::sync::{mpsc, Semaphore};
-    use tokio::time::timeout;
+    use tokio::time::{sleep, timeout};
 
     #[tokio::test]
     async fn test_established_ignores_start_events() {
@@ -1012,6 +1013,35 @@ mod tests {
 
             assert_eq!(peer.statistics.update_sent, sent, "{name}: sent");
             assert_eq!(peer.send_queue.len(), queued, "{name}: queued");
+        }
+    }
+
+    #[tokio::test]
+    async fn test_established_unread_keepalive_stops_hold_expiry() {
+        // The loop picks a ready branch at random, so use many sessions.
+        let mut sessions = Vec::new();
+        for _ in 0..20 {
+            let mut peer = create_test_peer_with_state(BgpState::Established).await;
+            let (msg_tx, msg_rx) = mpsc::channel(1);
+            peer.conn.as_mut().unwrap().msg_rx = msg_rx;
+            peer.fsm.timers.hold_time = Duration::from_millis(600);
+            peer.fsm.timers.start_hold_timer();
+            let mut session = Box::pin(async move { peer.handle_established().await });
+            assert!(timeout(Duration::from_millis(5), &mut session)
+                .await
+                .is_err());
+            msg_tx
+                .send(Ok(KeepaliveMessage {}.serialize()))
+                .await
+                .unwrap();
+            sessions.push((session, msg_tx));
+        }
+
+        // No session runs until its hold time has passed.
+        sleep(Duration::from_millis(700)).await;
+        for (mut session, _msg_tx) in sessions {
+            let ended = timeout(Duration::from_millis(5), &mut session).await;
+            assert!(ended.is_err(), "session ended with a KEEPALIVE unread");
         }
     }
 

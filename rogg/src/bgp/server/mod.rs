@@ -22,6 +22,7 @@ pub(crate) mod ops;
 pub(crate) mod ops_mgmt;
 pub(crate) mod prometheus;
 pub(crate) mod propagate;
+mod thread;
 
 use crate::bgp::bmp::destination::{BmpDestination, BmpTcpClient};
 use crate::bgp::bmp::task::BmpTask;
@@ -67,6 +68,7 @@ use std::path::PathBuf;
 use std::str::FromStr;
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
+use thread::ServerThread;
 use tokio::io::AsyncWriteExt;
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{mpsc, oneshot};
@@ -721,13 +723,14 @@ impl BgpServer {
     /// this; library code should use `start`.
     pub async fn run(mut self) -> Result<(), Error> {
         let listener = self.bind().await?;
-        self.serve(listener).await;
+        ServerThread::spawn(self.serve(listener))?.finished().await;
         Ok(())
     }
 
     /// Bind the listener, start the configured peers and services, and spawn
-    /// the server on the current tokio runtime. Returns once the listener is
-    /// bound. The server stops on `Server::shutdown` or when the last handle is
+    /// the server on its own thread. Its I/O, timers and peer tasks use the
+    /// current tokio runtime. Returns once the listener is bound. The server
+    /// stops on `Server::shutdown`, or when the last handle or the runtime is
     /// dropped.
     pub async fn start(mut self) -> Result<Server, Error> {
         let bgp = self.handle();
@@ -736,7 +739,7 @@ impl BgpServer {
         // management channel open.
         let (unused_tx, _) = mpsc::channel(1);
         drop(mem::replace(&mut self.mgmt_tx, unused_tx));
-        tokio::spawn(self.serve(listener));
+        tokio::spawn(ServerThread::spawn(self.serve(listener))?.finished());
         Ok(bgp)
     }
 
