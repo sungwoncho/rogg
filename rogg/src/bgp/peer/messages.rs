@@ -13,7 +13,8 @@
 // limitations under the License.
 
 use super::fsm::FsmEvent;
-use super::{BgpOpenParams, PeerCapabilities, PendingRoute, QueuedMessage};
+use super::send_queue::{coalesce, QueuedMessage};
+use super::{BgpOpenParams, PeerCapabilities, PendingRoute};
 use crate::bgp::log::{debug, info, warn};
 use crate::bgp::metrics;
 use crate::bgp::server::ops::ServerOp;
@@ -713,7 +714,11 @@ impl Peer {
     /// Send the queue in order.
     pub(super) async fn flush_send_queue(&mut self) -> Result<(), io::Error> {
         let mut sent_update = false;
-        for msg in mem::take(&mut self.send_queue) {
+        let mut queue = mem::take(&mut self.send_queue);
+        if queue.len() > 1 {
+            queue = coalesce(queue, self.capabilities.send_format(self.session_type));
+        }
+        for msg in queue {
             match msg {
                 QueuedMessage::Update(bytes) => {
                     self.send_update(bytes).await?;
