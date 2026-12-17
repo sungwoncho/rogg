@@ -42,6 +42,12 @@ up, and other peers' routes wait behind at most 4 of its updates.
 Keepalives and timers keep running, and messages left unread still count
 as received for the hold timer.
 
+Sending a peer the whole table (session up, route refresh, soft reset,
+policy change) takes long when the table is large. The server does it in
+steps of 1000 routes and handles other work in between. One resend runs at
+a time, the rest wait in a queue. Routes that change meanwhile are sent as
+usual.
+
 ## Routes
 
 ### Terms
