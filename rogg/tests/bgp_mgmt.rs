@@ -30,8 +30,9 @@ use rogg::bgp::metrics;
 use rogg::bgp::peer::BgpState as FsmState;
 use rogg::bgp::policy::DEFAULT_DENY_ALL;
 use rogg::bgp::server::BgpServer;
+use rogg::bgp::wire::msg::BgpMessage;
 use rogg::bgp::wire::msg_notification::{BgpError, CeaseSubcode};
-use rogg::bgp::wire::msg_update::{attr_flags, attr_type_code};
+use rogg::bgp::wire::msg_update::{attr_flags, attr_type_code, NextHopAddr, UpdateMessage};
 use rogg::bgp::{Error as ApiError, Table};
 use rogg::conf::bgp::{
     AddPathSend, Afi, AfiSafi, AfiSafiConfig, BgpConfig, BmpConfig, LlgrConfig, MaxPrefixAction,
@@ -1936,8 +1937,8 @@ async fn test_commit_policy_change_takes_effect() {
     }
 }
 
-/// Graceful shutdown and policy assignment change by commit without a
-/// session reset.
+/// Policy assignment and settings that only change import or export are
+/// committed without a session reset.
 #[tokio::test]
 async fn test_commit_live_peer_changes_keep_session() {
     struct TestCase {
@@ -1956,6 +1957,26 @@ async fn test_commit_live_peer_changes_keep_session() {
                     family.export_policy = vec![DEFAULT_DENY_ALL.to_string()];
                 }
             },
+        },
+        TestCase {
+            desc: "next-hop-self",
+            change: |peer| peer.next_hop_self = true,
+        },
+        TestCase {
+            desc: "send-rpki-community",
+            change: |peer| peer.send_rpki_community = true,
+        },
+        TestCase {
+            desc: "tunnel-encap-send",
+            change: |peer| peer.tunnel_encap_send = true,
+        },
+        TestCase {
+            desc: "tunnel-encap-accept",
+            change: |peer| peer.tunnel_encap_accept = true,
+        },
+        TestCase {
+            desc: "enforce-first-as",
+            change: |peer| peer.enforce_first_as = false,
         },
     ];
 
@@ -1994,6 +2015,244 @@ async fn test_commit_live_peer_changes_keep_session() {
         )
         .await;
     }
+}
+
+/// Commit `change` to the peer at `addr`.
+async fn commit_peer_change(server: &TestServer, addr: &str, change: fn(&mut ConfPeerConfig)) {
+    let text = server.client.get_config().await.unwrap().text;
+    let mut candidate = BgpConfig::from_conf_str(&text).unwrap();
+    change(candidate.find_peer_mut(addr.parse().unwrap()).unwrap());
+    server
+        .apply_config(candidate.to_conf_str().unwrap())
+        .await
+        .expect("commit");
+}
+
+/// IP-in-IP tunnel to 10.0.0.10 (RFC 9012 Section 3.1).
+const TUNNEL: [u8; 16] = [0, 7, 0, 12, 6, 10, 0, 0, 0, 0, 0, 1, 10, 0, 0, 10];
+
+/// UPDATE for 192.168.1.0/24 with `TUNNEL` and next hop 10.0.0.2.
+fn tunnel_update(first_as: u16) -> Vec<u8> {
+    build_raw_update(
+        &[],
+        &[
+            &attr_origin_igp(),
+            &attr_as_path_2byte(vec![first_as]),
+            &attr_next_hop(Ipv4Addr::new(10, 0, 0, 2)),
+            &build_attr_bytes(
+                attr_flags::OPTIONAL | attr_flags::TRANSITIVE,
+                attr_type_code::TUNNEL_ENCAPSULATION,
+                TUNNEL.len() as u8,
+                &TUNNEL,
+            ),
+        ],
+        &[24, 192, 168, 1],
+        None,
+    )
+}
+
+/// Server in AS 65001 with an eBGP sender at 127.0.0.2, set up by `setup`,
+/// and an iBGP receiver at 127.0.0.3 that is sent tunnels.
+async fn setup_sender_and_receiver(
+    setup: fn(&mut ConfPeerConfig),
+    sender_caps: Option<Vec<Vec<u8>>>,
+) -> (TestServer, FakePeer, FakePeer) {
+    let mut config = bgp_config(65001, "127.0.0.1:0", Ipv4Addr::new(1, 1, 1, 1), 300);
+    add_passive_peer(&mut config, "127.0.0.2");
+    add_passive_peer(&mut config, "127.0.0.3");
+    setup(&mut config.peers[0]);
+    config.peers[1].tunnel_encap_send = true;
+    let server = start_test_server(config).await;
+    for addr in ["127.0.0.2", "127.0.0.3"] {
+        apply_permit_all(&server, addr).await;
+    }
+    let sender = FakePeer::connect_and_handshake(
+        Some("127.0.0.2"),
+        &server,
+        65002,
+        Ipv4Addr::new(2, 2, 2, 2),
+        sender_caps,
+    )
+    .await;
+    let receiver = FakePeer::connect_and_handshake(
+        Some("127.0.0.3"),
+        &server,
+        65001,
+        Ipv4Addr::new(3, 3, 3, 3),
+        None,
+    )
+    .await;
+    for addr in ["127.0.0.2", "127.0.0.3"] {
+        poll_peer_established(&server, addr).await;
+    }
+    (server, sender, receiver)
+}
+
+/// Committing an export setting resends the routes with it applied.
+#[tokio::test]
+async fn test_commit_export_setting_resends_routes() {
+    struct TestCase {
+        desc: &'static str,
+        change: fn(&mut ConfPeerConfig),
+        applied: fn(&UpdateMessage) -> bool,
+    }
+    let cases = [
+        TestCase {
+            desc: "next-hop-self",
+            change: |peer| peer.next_hop_self = true,
+            applied: |update| {
+                update.next_hop() == Some(NextHopAddr::Ipv4(Ipv4Addr::new(127, 0, 0, 1)))
+            },
+        },
+        TestCase {
+            desc: "send-rpki-community",
+            change: |peer| peer.send_rpki_community = true,
+            applied: |update| update.extended_communities().is_some(),
+        },
+        TestCase {
+            desc: "tunnel-encap-send off",
+            change: |peer| peer.tunnel_encap_send = false,
+            applied: |update| update.tunnel_encap().is_none(),
+        },
+    ];
+
+    for TestCase {
+        desc,
+        change,
+        applied,
+    } in cases
+    {
+        let (server, mut sender, mut receiver) =
+            setup_sender_and_receiver(|peer| peer.tunnel_encap_accept = true, None).await;
+        sender.send_raw(&tunnel_update(65002)).await;
+        assert!(!applied(&receiver.read_update().await), "{desc}: before");
+
+        commit_peer_change(&server, "127.0.0.3", change).await;
+        assert!(applied(&receiver.read_update().await), "{desc}: after");
+    }
+}
+
+/// Committing an import setting that filters routes before Adj-RIB-In asks
+/// the peer for its routes again (RFC 2918). A peer without the Route
+/// Refresh capability is reset instead.
+#[tokio::test]
+async fn test_commit_import_setting_refreshes_routes() {
+    struct TestCase {
+        desc: &'static str,
+        change: fn(&mut ConfPeerConfig),
+        first_as: u16,
+        accepted_before: bool,
+    }
+    let cases = [
+        TestCase {
+            desc: "tunnel-encap-accept",
+            change: |peer| peer.tunnel_encap_accept = true,
+            first_as: 65002,
+            accepted_before: true,
+        },
+        TestCase {
+            desc: "enforce-first-as off",
+            change: |peer| peer.enforce_first_as = false,
+            first_as: 65099,
+            accepted_before: false,
+        },
+    ];
+
+    for TestCase {
+        desc,
+        change,
+        first_as,
+        accepted_before,
+    } in cases
+    {
+        let route_refresh = vec![2, 0];
+        let (server, mut sender, mut receiver) =
+            setup_sender_and_receiver(|_| {}, Some(vec![route_refresh])).await;
+        sender.send_raw(&tunnel_update(first_as)).await;
+        if accepted_before {
+            let update = receiver.read_update().await;
+            assert!(update.tunnel_encap().is_none(), "{desc}: before");
+        }
+
+        commit_peer_change(&server, "127.0.0.2", change).await;
+        // The End-of-RIB comes first
+        let msg = loop {
+            match sender.read_message().await {
+                BgpMessage::Update(_) => continue,
+                msg => break msg,
+            }
+        };
+        assert!(
+            matches!(msg, BgpMessage::RouteRefresh(_)),
+            "{desc}: expected ROUTE-REFRESH, got {msg:?}"
+        );
+        sender.send_raw(&tunnel_update(first_as)).await;
+        let update = receiver.read_update().await;
+        assert_eq!(
+            update.tunnel_encap().is_some(),
+            accepted_before,
+            "{desc}: after"
+        );
+
+        let (server, mut sender, _receiver) = setup_sender_and_receiver(|_| {}, None).await;
+        commit_peer_change(&server, "127.0.0.2", change).await;
+        sender.read_notification().await;
+    }
+}
+
+/// Turning enforce-first-as on withdraws the peer's routes that fail it,
+/// without waiting for the refresh.
+#[tokio::test]
+async fn test_commit_enforce_first_as_withdraws() {
+    let (server, mut sender, mut receiver) =
+        setup_sender_and_receiver(|peer| peer.enforce_first_as = false, Some(vec![vec![2, 0]]))
+            .await;
+    sender.send_raw(&tunnel_update(65099)).await;
+    receiver.read_update().await;
+
+    commit_peer_change(&server, "127.0.0.2", |peer| peer.enforce_first_as = true).await;
+    let update = receiver.read_update().await;
+    assert_eq!(update.withdrawn_routes().len(), 1);
+}
+
+/// Committing an import setting while the peer restarts keeps its stale
+/// routes (RFC 4724 Section 4.2). Its next session uses the setting.
+#[tokio::test]
+async fn test_commit_import_setting_keeps_gr_stale_routes() {
+    let caps = || {
+        Some(vec![
+            build_multiprotocol_capability_ipv4_unicast(),
+            build_gr_capability(60, true),
+        ])
+    };
+    let (server, mut sender, _receiver) =
+        setup_sender_and_receiver(|peer| peer.idle_hold_time_secs = Some(0), caps()).await;
+    // Tunnels of the path to 192.168.1.0/24, None without a route
+    let tunnels = || async {
+        let request = ListRoutesRequest::default();
+        let routes = server.client.list_routes(request).await.unwrap();
+        routes
+            .first()
+            .map(|route| route.paths[0].tunnel_encap.len())
+    };
+    sender.send_raw(&tunnel_update(65002)).await;
+    poll_until(|| async { tunnels().await == Some(0) }, "learned").await;
+
+    drop(sender);
+    poll_peer_not_established(&server, "127.0.0.2").await;
+    commit_peer_change(&server, "127.0.0.2", |peer| peer.tunnel_encap_accept = true).await;
+    assert_eq!(tunnels().await, Some(0), "stale route kept");
+
+    let mut sender = FakePeer::connect_and_handshake(
+        Some("127.0.0.2"),
+        &server,
+        65002,
+        Ipv4Addr::new(2, 2, 2, 2),
+        caps(),
+    )
+    .await;
+    sender.send_raw(&tunnel_update(65002)).await;
+    poll_until(|| async { tunnels().await == Some(1) }, "relearned").await;
 }
 
 /// Committing admin-down stops the session, committing it back starts it.

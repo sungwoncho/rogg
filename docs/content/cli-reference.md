@@ -206,7 +206,7 @@ show candidate          # The in-memory candidate (config-bgp only)
 
 ### Commit Constraints
 
-A commit that changes `asn`, `router-id` or `listen-addr` is rejected. Stop the daemon, edit `rogg.conf` and start it again instead. A commit that changes a peer's settings resets that peer's session. Changes to the peer's name, `admin-down`, `graceful-shutdown` and a family's import or export policy apply to the running session without a reset.
+A commit that changes `asn`, `router-id` or `listen-addr` is rejected. Stop the daemon, edit `rogg.conf` and start it again instead. A commit that changes a peer's settings resets that peer's session. Changes to the peer's name, `admin-down`, `graceful-shutdown`, `next-hop-self`, `send-rpki-community`, `tunnel-encap-send` and a family's import or export policy apply to the running session without a reset. So do changes to `tunnel-encap-accept` and `enforce-first-as`: rogg asks the peer for its routes again with a ROUTE-REFRESH, and resets the session only if the peer doesn't support it.
 
 ## Scripting
 
