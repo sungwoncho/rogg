@@ -62,7 +62,7 @@ A `tunnel-set` is not matched against: it lists the tunnels that `set tunnel-enc
 | `protocol <ipv4\|ipv6>` | Allowed payload, may repeat. Both when absent. |
 | `ds <N>` | DS byte of the outer IP header. |
 
-An endpoint in a special-purpose block that can't be a destination (RFC 6890, such as loopback or documentation addresses) is a config error. A `tunnel-set` can't be named `remove` or `remove-type`.
+An endpoint in a special-purpose block that can't be a destination or isn't forwarded (RFC 6890, such as loopback or documentation addresses) is a config error. Multicast addresses are accepted. A `tunnel-set` can't be named `remove` or `remove-type`.
 
 See [Tunnel Encapsulation](tunnel-encapsulation.md).
 
