@@ -95,7 +95,7 @@ The server holds all of them together, as BGP's RIB.
    again.
 5. If the best path changed, each other peer's export policy decides what
    to send it. Its Adj-RIB-Out records what was sent, so we know what to
-   withdraw later.
+   withdraw later and don't send a path again unchanged.
 
 ### Why keep the Adj-RIB-In
 
