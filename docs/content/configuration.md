@@ -115,6 +115,8 @@ The block header is the peer's name, which ggsh uses to refer to it. Names and a
 
 To peer with an IPv6 link-local address, add the interface it is on after a `%`, as in `fe80::1%eth0`. We dial out of that interface and accept connections from that address only on it.
 
+Only the keys below are allowed in a peer block. Server settings such as `hold-time` are rejected there.
+
 | Key | Value | Description |
 |---|---|---|
 | `addr` | IP | Required. Peer address, with `%<interface>` for a link-local address. |
