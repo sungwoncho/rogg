@@ -591,6 +591,7 @@ fn build_export_attrs(
     path: &Path,
     ctx: &PeerExportContext,
     route_key: &RouteKey,
+    med: Option<u32>,
 ) -> Option<Arc<PathAttrs>> {
     // RFC 4456: RR attributes (skip for RS clients)
     let (originator_id, cluster_list) = if ctx.rs_client {
@@ -605,7 +606,7 @@ fn build_export_attrs(
         next_hop: build_export_next_hop(path, ctx, route_key)?,
         source: path.attrs.source,
         local_pref: build_export_local_pref(path, ctx),
-        med: build_export_med(path, ctx),
+        med,
         atomic_aggregate: path.attrs.atomic_aggregate,
         aggregator: path.attrs.aggregator.clone(),
         communities: build_export_communities(path, ctx),
@@ -673,10 +674,18 @@ fn compute_export_path(
         return None;
     }
 
+    // RFC 4271 5.1.4 forbids propagating a received MED to another AS, not one
+    // set by local export policy, so keep a MED the policy changed.
+    let med = if exported.attrs.med != path.attrs.med {
+        exported.attrs.med
+    } else {
+        build_export_med(&exported, ctx)
+    };
+
     Some(Path {
         local_path_id: exported.local_path_id,
         remote_path_id: exported.remote_path_id,
-        attrs: build_export_attrs(&exported, ctx, route_key)?,
+        attrs: build_export_attrs(&exported, ctx, route_key, med)?,
         stale: false,
         rpki_state: RpkiValidation::NotFound,
     })
@@ -2255,6 +2264,47 @@ mod tests {
     }
 
     #[test]
+    fn test_export_policy_set_med_kept_toward_ebgp() {
+        // RFC 4271 Section 5.1.4: a MED set by local export policy is sent to
+        // eBGP peers, a received one is not.
+        let mut path = make_path(
+            RouteSource::Ebgp {
+                peer_ip: test_ip(2),
+                bgp_id: test_bgp_id(2),
+            },
+            vec![as_seq(vec![65002])],
+            NextHopAddr::Ipv4(Ipv4Addr::new(192, 168, 1, 1)),
+        );
+        path.attrs_mut().med = Some(10);
+        let route = vec![RoutePath {
+            key: RouteKey::Prefix(IpNetwork::V4(Ipv4Net {
+                addr: Ipv4Addr::new(10, 1, 4, 0),
+                prefix_length: 24,
+            })),
+            path: Arc::new(path),
+        }];
+
+        let set_med = Arc::new(
+            Policy::new("set-med".to_string()).with(
+                Statement::new()
+                    .then(Action::SetMed(Some(50)))
+                    .then(Action::Accept),
+            ),
+        );
+        let accept =
+            Arc::new(Policy::new("accept".to_string()).with(Statement::new().then(Action::Accept)));
+
+        for (policy, expected) in [(set_med, Some(50)), (accept, None)] {
+            let export_policies = test_export_policies(vec![policy]);
+            let mut ctx = make_peer_export_ctx(65001, 65003, false, false, false);
+            ctx.export_policies = &export_policies;
+            let routes = compute_routes_for_peer(&route, &ctx);
+            assert_eq!(routes.len(), 1);
+            assert_eq!(routes[0].path.med(), expected);
+        }
+    }
+
+    #[test]
     fn test_encode_announcements_too_large() {
         // RFC 4271 Section 9.2: a route that doesn't fit is not advertised
         let (tx, _rx) = mpsc::unbounded_channel();
@@ -2667,7 +2717,7 @@ mod tests {
                 addr: Ipv4Addr::new(10, 1, 0, 0),
                 prefix_length: 24,
             }));
-            let attrs = build_export_attrs(&path, &ctx, &route_key).unwrap();
+            let attrs = build_export_attrs(&path, &ctx, &route_key, None).unwrap();
             assert_eq!(attrs.tunnel_encap.is_some(), tunnel_encap_send, "{name}");
             let expected = if tunnel_encap_send {
                 vec![route_target, from_encapsulation(7)]
