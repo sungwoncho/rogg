@@ -49,7 +49,7 @@ use crate::conf::language_bgp::BgpServiceBody;
 use crate::net::apply_gtsm;
 #[cfg(any(target_os = "linux", target_os = "freebsd"))]
 use crate::net::apply_tcp_md5;
-#[cfg(target_os = "freebsd")]
+#[cfg(any(target_os = "linux", target_os = "freebsd"))]
 use crate::net::remove_tcp_md5;
 #[cfg(any(target_os = "linux", target_os = "freebsd"))]
 use crate::net::set_ttl_max;
@@ -467,6 +467,13 @@ impl PeerInfo {
             bmp_session: None,
             last_session: None,
         }
+    }
+
+    /// Peer ASN of the live session, else of the last established one.
+    pub fn last_known_asn(&self) -> Option<u32> {
+        self.conn
+            .asn
+            .or(self.last_session.map(|session| session.asn))
     }
 
     /// Get the connection state if the session is Established
@@ -1280,7 +1287,7 @@ impl BgpServer {
             });
         }
 
-        #[cfg(target_os = "freebsd")]
+        #[cfg(any(target_os = "linux", target_os = "freebsd"))]
         if let (Some(fd), Some(cfg)) = (self.listener_fd, self.config.find_peer(peer_ip)) {
             if cfg.md5_key_file.is_some() {
                 if let Err(e) = remove_tcp_md5(fd, peer_ip) {
