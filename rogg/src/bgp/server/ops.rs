@@ -13,7 +13,7 @@
 // limitations under the License.
 
 use super::metrics::MetricsSnapshot;
-use super::{AdminState, BgpServer, BmpOp, BmpPeerIdentity, BmpPeerStats, LastSession};
+use super::{AdminState, BgpServer, BmpOp, BmpPeerIdentity, BmpPeerStats, LastSession, PeerInfo};
 use crate::bgp::log::{debug, info, warn};
 use crate::bgp::metrics;
 use crate::bgp::peer::{BgpState, PeerCapabilities, PeerOp, PendingRoute};
@@ -287,7 +287,7 @@ impl BgpServer {
 
     /// Rebuild a peer's import and export policies from its config.
     pub(super) fn refresh_peer_policies(&mut self, peer_ip: IpAddr) {
-        let Some(asn) = self.peers.get(&peer_ip).and_then(|peer| peer.conn.asn) else {
+        let Some(asn) = self.peers.get(&peer_ip).and_then(PeerInfo::last_known_asn) else {
             return;
         };
         let Some(peer_config) = self.config.find_peer(peer_ip) else {
@@ -1017,6 +1017,22 @@ impl BgpServer {
             cluster_id: self.config.cluster_id(),
             enforce_first_as: peer_cfg.enforce_first_as,
         })
+    }
+
+    /// Re-run import policy on one peer's stored adj-rib-in for the given families.
+    pub(crate) async fn reevaluate_adj_rib_in(&mut self, peer_ip: IpAddr, afi_safis: &[AfiSafi]) {
+        let Some(adj_rib_in) = self.rib.adj_rib_in(peer_ip) else {
+            return;
+        };
+        let keys: Vec<RouteKey> = afi_safis
+            .iter()
+            .flat_map(|&afi_safi| adj_rib_in.routes(Some(afi_safi)))
+            .map(|route| route.key.clone())
+            .collect();
+        let delta = self.reapply_import_policy(peer_ip, Some(&keys));
+        if delta.has_changes() {
+            self.propagate_routes(delta).await;
+        }
     }
 }
 
