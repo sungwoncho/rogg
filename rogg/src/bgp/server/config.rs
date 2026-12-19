@@ -129,7 +129,22 @@ pub(crate) fn validate_values(config: &BgpConfig) -> Result<PolicyContext, Strin
     }
     validate_originate(&config.originate, &config.defined_sets.tunnel_sets)?;
     validate_originate_ls(&config.originate_ls, config.bgp_ls.instance_id)?;
-    PolicyContext::from_config(config)
+    let policy_ctx = PolicyContext::from_config(config)?;
+    validate_policy_refs(config, &policy_ctx)?;
+    Ok(policy_ctx)
+}
+
+/// Check that every policy a peer names is defined.
+fn validate_policy_refs(config: &BgpConfig, policy_ctx: &PolicyContext) -> Result<(), String> {
+    for peer in &config.peers {
+        let names = peer.import_policy_names().into_iter();
+        for name in names.chain(peer.export_policy_names()) {
+            if !policy_ctx.policies.contains_key(&name) {
+                return Err(format!("peer {}: policy '{}' not found", peer.addr, name));
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Write the `service bgp` block `text` to `rogg.conf`. No-op without a
