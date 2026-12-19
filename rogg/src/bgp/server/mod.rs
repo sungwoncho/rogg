@@ -219,19 +219,15 @@ pub struct BmpTaskInfo {
     pub addr: SocketAddr,
     pub statistics_timeout: Option<u64>,
     pub task_tx: mpsc::UnboundedSender<Arc<BmpOp>>,
+    /// Stops the task at once, dropping its queued messages.
+    stop_tx: oneshot::Sender<()>,
 }
 
 impl BmpTaskInfo {
-    pub fn new(
-        addr: SocketAddr,
-        statistics_timeout: Option<u64>,
-        task_tx: mpsc::UnboundedSender<Arc<BmpOp>>,
-    ) -> Self {
-        Self {
-            addr,
-            statistics_timeout,
-            task_tx,
-        }
+    /// Stop the task at once. Dropping the info instead lets the task send
+    /// what is queued before it exits.
+    fn stop(self) {
+        let _ = self.stop_tx.send(());
     }
 }
 
@@ -467,6 +463,13 @@ impl PeerInfo {
             bmp_session: None,
             last_session: None,
         }
+    }
+
+    /// Peer ASN of the live session, else of the last established one.
+    pub fn last_known_asn(&self) -> Option<u32> {
+        self.conn
+            .asn
+            .or(self.last_session.map(|session| session.asn))
     }
 
     /// Get the connection state if the session is Established
@@ -956,8 +959,7 @@ impl BgpServer {
                 continue;
             };
 
-            let task_tx = self.spawn_bmp_task(addr, bmp_cfg.statistics_timeout);
-            let task_info = BmpTaskInfo::new(addr, bmp_cfg.statistics_timeout, task_tx);
+            let task_info = self.spawn_bmp_task(addr, bmp_cfg.statistics_timeout);
             self.bmp_tasks.insert(addr, task_info);
 
             info!(%addr, "configured BMP server");
@@ -1007,11 +1009,10 @@ impl BgpServer {
         statistics_timeout: Option<u64>,
     ) {
         if let Some(task_info) = self.bmp_tasks.remove(&addr) {
-            drop(task_info.task_tx);
+            task_info.stop();
         }
-        let task_tx = self.spawn_bmp_task(addr, statistics_timeout);
-        self.bmp_tasks
-            .insert(addr, BmpTaskInfo::new(addr, statistics_timeout, task_tx));
+        let task_info = self.spawn_bmp_task(addr, statistics_timeout);
+        self.bmp_tasks.insert(addr, task_info);
         info!(%addr, "BMP task spawned");
         let established = self.get_established_peers();
         if let Some(info_ref) = self.bmp_tasks.get(&addr) {
@@ -1019,10 +1020,10 @@ impl BgpServer {
         }
     }
 
-    /// Drop the BMP task for `addr` if running. Idempotent.
+    /// Stop the BMP task for `addr` if running. Idempotent.
     pub(crate) fn stop_single_bmp_task(&mut self, addr: SocketAddr) {
         if let Some(task_info) = self.bmp_tasks.remove(&addr) {
-            drop(task_info.task_tx);
+            task_info.stop();
             info!(%addr, "BMP task stopped");
         }
     }
@@ -1368,8 +1369,9 @@ impl BgpServer {
         &self,
         addr: SocketAddr,
         statistics_timeout: Option<u64>,
-    ) -> mpsc::UnboundedSender<Arc<BmpOp>> {
+    ) -> BmpTaskInfo {
         let (task_tx, task_rx) = mpsc::unbounded_channel();
+        let (stop_tx, stop_rx) = oneshot::channel();
 
         let destination = BmpDestination::TcpClient(BmpTcpClient::new(addr));
 
@@ -1385,10 +1387,15 @@ impl BgpServer {
         let sys_descr = self.config.sys_descr();
 
         tokio::spawn(async move {
-            task.run(sys_name, sys_descr).await;
+            task.run(sys_name, sys_descr, stop_rx).await;
         });
 
-        task_tx
+        BmpTaskInfo {
+            addr,
+            statistics_timeout,
+            task_tx,
+            stop_tx,
+        }
     }
 }
 
