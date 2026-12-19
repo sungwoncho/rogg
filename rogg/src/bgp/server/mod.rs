@@ -82,6 +82,17 @@ pub(crate) fn parse_prefix_and_nexthop(
     let nh_addr: IpAddr = nh_str
         .parse()
         .map_err(|_| format!("invalid nexthop '{}'", nh_str))?;
+    // RFC 4271 Section 6.3: peers treat these next hops as invalid.
+    let invalid = match nh_addr {
+        IpAddr::V4(v4) => v4.is_multicast() || v4.is_broadcast(),
+        IpAddr::V6(v6) => v6.is_multicast(),
+    };
+    if invalid {
+        return Err(format!(
+            "invalid nexthop '{}': not a unicast address",
+            nh_str
+        ));
+    }
     let next_hop = match nh_addr {
         IpAddr::V4(v4) => NextHopAddr::Ipv4(v4),
         IpAddr::V6(v6) => NextHopAddr::Ipv6(v6),
@@ -467,6 +478,13 @@ impl PeerInfo {
             bmp_session: None,
             last_session: None,
         }
+    }
+
+    /// Peer ASN of the live session, else of the last established one.
+    pub fn last_known_asn(&self) -> Option<u32> {
+        self.conn
+            .asn
+            .or(self.last_session.map(|session| session.asn))
     }
 
     /// Get the connection state if the session is Established
