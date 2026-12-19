@@ -13,7 +13,7 @@
 // limitations under the License.
 
 use super::metrics::MetricsSnapshot;
-use super::{AdminState, BgpServer, BmpOp, BmpPeerIdentity, BmpPeerStats, LastSession};
+use super::{AdminState, BgpServer, BmpOp, BmpPeerIdentity, BmpPeerStats, LastSession, PeerInfo};
 use crate::bgp::log::{debug, info, warn};
 use crate::bgp::metrics;
 use crate::bgp::peer::{BgpState, PeerCapabilities, PeerOp, PendingRoute};
@@ -31,6 +31,7 @@ use crate::bgp::wire::msg_open::OpenMessage;
 use crate::bgp::wire::msg_open_types::StaleFilter;
 use crate::bgp::wire::msg_route_refresh::RouteRefreshSubtype;
 use crate::bgp::wire::msg_update::NextHopAddr;
+use crate::bgp::wire::msg_update_types::AsPathSegmentType;
 use crate::bgp::wire::multiprotocol::{Afi, AfiSafi, Safi};
 use crate::conf::bgp::{AddPathSend, MaxPrefixAction, MaxPrefixSetting, PeerConfig};
 use crate::net::{
@@ -287,7 +288,7 @@ impl BgpServer {
 
     /// Rebuild a peer's import and export policies from its config.
     pub(super) fn refresh_peer_policies(&mut self, peer_ip: IpAddr) {
-        let Some(asn) = self.peers.get(&peer_ip).and_then(|peer| peer.conn.asn) else {
+        let Some(asn) = self.peers.get(&peer_ip).and_then(PeerInfo::last_known_asn) else {
             return;
         };
         let Some(peer_config) = self.config.find_peer(peer_ip) else {
@@ -1091,6 +1092,7 @@ impl IngressChecks {
         withdraw_invalid_routes(routes, |path| {
             (is_ebgp && self.enforce_first_as && !check_first_as(path, self.peer_asn, self.peer_ip))
                 || is_next_hop_local(path, self.local_addr)
+                || has_confed_segment(path)
                 || has_as_path_loop(path, self.local_asn)
                 || (!is_ebgp && has_route_reflector_loop(path, self.local_bgp_id, self.cluster_id))
         });
@@ -1151,6 +1153,17 @@ fn is_next_hop_local(path: &Path, local_addr: Option<IpAddr>) -> bool {
         (NextHopAddr::Ipv6(nh), IpAddr::V6(local)) => nh == &local,
         _ => false,
     }
+}
+
+/// RFC 5065 Section 5: rogg has no confederation support, so AS_CONFED
+/// segments can only come from a misconfigured neighbor.
+fn has_confed_segment(path: &Path) -> bool {
+    path.as_path().iter().any(|seg| {
+        matches!(
+            seg.segment_type,
+            AsPathSegmentType::AsConfedSequence | AsPathSegmentType::AsConfedSet
+        )
+    })
 }
 
 /// RFC 4271 9.1.2: AS_PATH must not contain local ASN.
