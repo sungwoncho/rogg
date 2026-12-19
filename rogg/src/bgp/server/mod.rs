@@ -469,6 +469,13 @@ impl PeerInfo {
         }
     }
 
+    /// Peer ASN of the live session, else of the last established one.
+    pub fn last_known_asn(&self) -> Option<u32> {
+        self.conn
+            .asn
+            .or(self.last_session.map(|session| session.asn))
+    }
+
     /// Get the connection state if the session is Established
     pub fn established_conn(&self) -> Option<&ConnectionState> {
         (self.conn.state == BgpState::Established).then_some(&self.conn)
@@ -998,8 +1005,8 @@ impl BgpServer {
     }
 
     /// Spawn (or restart) a BMP task for `addr` with the given statistics
-    /// timeout. Sends the established-peer initial state once spawned so the
-    /// remote sees existing peers immediately. Used by both
+    /// timeout. The task asks for the established-peer initial state each time
+    /// its session to the collector starts. Used by both
     /// `reconfigure_bmp_servers` and `handle_add_bmp_server`.
     pub(crate) fn spawn_single_bmp_task(
         &mut self,
@@ -1013,10 +1020,6 @@ impl BgpServer {
         self.bmp_tasks
             .insert(addr, BmpTaskInfo::new(addr, statistics_timeout, task_tx));
         info!(%addr, "BMP task spawned");
-        let established = self.get_established_peers();
-        if let Some(info_ref) = self.bmp_tasks.get(&addr) {
-            ops_mgmt::send_initial_bmp_state(&info_ref.task_tx, established, &self.rib);
-        }
     }
 
     /// Drop the BMP task for `addr` if running. Idempotent.
