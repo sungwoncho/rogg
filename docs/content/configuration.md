@@ -120,7 +120,7 @@ To peer with an IPv6 link-local address, add the interface it is on after a `%`,
 | `addr` | IP | Required. Peer address, with `%<interface>` for a link-local address. |
 | `remote-as` | ASN | Required. Peer ASN. |
 | `port` | u16 | TCP port (default 179). |
-| `md5-key-file` | path | TCP MD5 key file (RFC 2385). Mode 600 recommended. |
+| `md5-key-file` | path | TCP MD5 key file (RFC 2385). Mode 600 recommended. Re-read each time the session restarts, so a key rotated in the file applies to the next session. |
 | `ttl-min` | u8 | RFC 5082 GTSM minimum TTL. |
 | `local-addr` | IP | Source IP of our connections to the peer. Unset, the OS picks it. |
 | `passive` | bool | Do not initiate connections. |

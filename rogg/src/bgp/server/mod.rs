@@ -469,6 +469,13 @@ impl PeerInfo {
         }
     }
 
+    /// Peer ASN of the live session, else of the last established one.
+    pub fn last_known_asn(&self) -> Option<u32> {
+        self.conn
+            .asn
+            .or(self.last_session.map(|session| session.asn))
+    }
+
     /// Get the connection state if the session is Established
     pub fn established_conn(&self) -> Option<&ConnectionState> {
         (self.conn.state == BgpState::Established).then_some(&self.conn)
@@ -713,6 +720,17 @@ impl BgpServer {
                 if let Err(e) = apply_tcp_md5(fd, addr.ip(), &key) {
                     error!(peer = %addr, error = %e, "failed to set TCP MD5 on listener");
                 }
+            }
+        }
+    }
+
+    /// Set the peer's TCP MD5 key on the listener, re-reading md5-key-file so
+    /// a key rotated in place applies to the next inbound session.
+    pub(crate) fn apply_listener_md5(&self, peer_ip: IpAddr, config: &PeerConfig) {
+        #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+        if let (Some(fd), Some(key)) = (self.listener_fd, config.read_md5_key()) {
+            if let Err(e) = apply_tcp_md5(fd, peer_ip, &key) {
+                error!(peer = %peer_ip, error = %e, "failed to set TCP MD5 on listener");
             }
         }
     }
@@ -1241,12 +1259,7 @@ impl BgpServer {
         self.peers
             .insert(peer_ip, PeerInfo::new(config.admin_down, peer_tx.clone()));
 
-        #[cfg(any(target_os = "linux", target_os = "freebsd"))]
-        if let (Some(fd), Some(key)) = (self.listener_fd, config.read_md5_key()) {
-            if let Err(e) = apply_tcp_md5(fd, peer_ip, &key) {
-                error!(peer = %peer_ip, error = %e, "failed to set TCP MD5 on listener for new peer");
-            }
-        }
+        self.apply_listener_md5(peer_ip, &config);
 
         if !config.admin_down {
             if config.passive_mode {
