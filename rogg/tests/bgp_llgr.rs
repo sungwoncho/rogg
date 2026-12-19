@@ -763,22 +763,26 @@ async fn test_llgr_restart_time_zero() {
 /// Peer restarts again before re-sending its routes or EoR.
 /// GR: the stale route is deleted at the next drop (RFC 4724 Section 4.2),
 /// also when it was re-sent after an earlier restart.
-/// LLGR: the LLGR timer is not reset (RFC 9494 Section 4.2).
+/// LLGR: the stale route is kept until the Long-Lived Stale Time ends, and
+/// the LLGR timer is not reset. A drop in the GR phase moves it to the LLGR
+/// phase at once (RFC 9494 Section 4.2).
 #[tokio::test]
 async fn test_consecutive_restart() {
-    // (phase, gr_restart_time, llgr_stale_time, re-send the route per restart)
-    let cases: [(&str, u16, u32, &[bool]); 3] = [
-        ("GR", 120, 0, &[false]),
-        ("GR re-sent once", 120, 0, &[true, false]),
-        ("LLGR", 1, 2, &[false]),
+    // (phase, gr_restart_time, llgr_stale_time, reconnect in the LLGR phase,
+    // re-send the route per restart)
+    let cases: [(&str, u16, u32, bool, &[bool]); 4] = [
+        ("GR", 120, 0, false, &[false]),
+        ("GR re-sent once", 120, 0, false, &[true, false]),
+        ("LLGR", 1, 2, true, &[false]),
+        ("LLGR, second drop in GR phase", 120, 2, false, &[false]),
     ];
 
-    for (phase, gr_restart_time, llgr_stale_time, resends) in cases {
+    for (phase, gr_restart_time, llgr_stale_time, llgr_phase, resends) in cases {
         let (server, mut fake) = setup_llgr(gr_restart_time, llgr_stale_time).await;
         announce_default_route(&server, &mut fake, Ipv4Addr::new(127, 0, 0, 2)).await;
         drop(fake.stream.take());
 
-        if llgr_stale_time > 0 {
+        if llgr_phase {
             poll_llgr_stale(&server, "10.0.0.0/24").await;
             // Reconnect ~1s into LLGR. The original sweep deadline is ~3s after
             // the first drop. A reset timer would push it past the timeout.
@@ -804,6 +808,10 @@ async fn test_consecutive_restart() {
             drop(fake.stream.take());
         }
 
+        if llgr_stale_time > 0 && !llgr_phase {
+            // Kept, in the LLGR phase, and swept long before the GR timer.
+            poll_llgr_stale(&server, "10.0.0.0/24").await;
+        }
         poll_routes_swept(
             &server,
             &format!("{phase}: stale route not removed after consecutive restart"),
@@ -1049,4 +1057,85 @@ async fn test_llgr_survives_vrp_update() {
     assert_eq!(routes.len(), 1);
     assert!(route_has_prefix(&routes[0], "10.0.0.0/24"));
     assert!(routes[0].paths[0].communities.contains(&LLGR_STALE));
+}
+
+/// RFC 4271 Section 3 and RFC 9494 Section 4.2: an import policy committed
+/// while the peer is down applies to its stale paths at once.
+#[tokio::test]
+async fn test_import_policy_change_applies_to_stale_routes() {
+    struct TestCase {
+        desc: &'static str,
+        gr_restart_time: u16,
+        llgr_stale_time: u32,
+        actions: ActionsConfig,
+    }
+    let reject = ActionsConfig {
+        reject: Some(true),
+        ..Default::default()
+    };
+    // RFC 9494 Section 4.2: a route tagged NO_LLGR by policy is not retained.
+    let no_llgr = ActionsConfig {
+        add_communities: vec![NO_LLGR.to_string()],
+        ..Default::default()
+    };
+    let cases = [
+        TestCase {
+            desc: "GR, reject",
+            gr_restart_time: 120,
+            llgr_stale_time: 0,
+            actions: reject.clone(),
+        },
+        TestCase {
+            desc: "LLGR, reject",
+            gr_restart_time: 1,
+            llgr_stale_time: 600,
+            actions: reject,
+        },
+        TestCase {
+            desc: "LLGR, tag NO_LLGR",
+            gr_restart_time: 1,
+            llgr_stale_time: 600,
+            actions: no_llgr,
+        },
+    ];
+
+    for case in cases {
+        let (server, mut fake) = setup_llgr(case.gr_restart_time, case.llgr_stale_time).await;
+        announce_default_route(&server, &mut fake, Ipv4Addr::new(127, 0, 0, 2)).await;
+        drop(fake);
+        if case.llgr_stale_time > 0 {
+            poll_llgr_stale(&server, "10.0.0.0/24").await;
+        } else {
+            poll_peer_not_established(&server, "127.0.0.2").await;
+        }
+        let routes = server
+            .client
+            .list_routes(ListRoutesRequest::default())
+            .await
+            .unwrap();
+        assert!(
+            routes.iter().any(|r| route_has_prefix(r, "10.0.0.0/24")),
+            "{}: stale route not kept after the drop",
+            case.desc
+        );
+
+        server
+            .client
+            .add_policy(
+                "down-peer".to_string(),
+                vec![StatementConfig {
+                    conditions: None,
+                    actions: Some(case.actions),
+                }],
+            )
+            .await
+            .unwrap();
+        apply_policy_to_common_families(&server, "127.0.0.2", "import", "down-peer").await;
+        poll_routes_swept(
+            &server,
+            &format!("{}: stale route kept after policy change", case.desc),
+            Duration::from_secs(5),
+        )
+        .await;
+    }
 }
