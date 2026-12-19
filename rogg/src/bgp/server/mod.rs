@@ -469,6 +469,13 @@ impl PeerInfo {
         }
     }
 
+    /// Peer ASN of the live session, else of the last established one.
+    pub fn last_known_asn(&self) -> Option<u32> {
+        self.conn
+            .asn
+            .or(self.last_session.map(|session| session.asn))
+    }
+
     /// Get the connection state if the session is Established
     pub fn established_conn(&self) -> Option<&ConnectionState> {
         (self.conn.state == BgpState::Established).then_some(&self.conn)
@@ -488,11 +495,11 @@ impl PeerInfo {
         (self.conn.state == BgpState::Established).then_some(&self.peer_tx)
     }
 
-    /// Ask the peer task for its statistics if the session is Established.
+    /// Ask the peer task for its cumulative message counters, readable in
+    /// every FSM state.
     pub fn request_statistics(&self) -> Option<oneshot::Receiver<PeerStatistics>> {
-        let peer_tx = self.established_peer_tx()?;
         let (tx, rx) = oneshot::channel();
-        peer_tx.send(PeerOp::GetStatistics(tx)).ok()?;
+        self.peer_tx.send(PeerOp::GetStatistics(tx)).ok()?;
         Some(rx)
     }
 
